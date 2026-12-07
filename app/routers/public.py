@@ -32,7 +32,7 @@ def public_config(request: Request, db: DB = Depends(get_db)):
                      "simliAgents": simli.agents_with_faces(out["avatar"]) if live else []}
     out["avatar"].pop("simliFaces", None)       # face IDs stay on the server
     out["avatar"]["agents"] = {k: {"posterUrl": str(v.get("posterUrl") or ""), "idleVideos": list(v.get("idleVideos") or []),
-                                   "talkVideos": list(v.get("talkVideos") or [])}
+                                   "talkVideos": list(v.get("talkVideos") or []), "voice": str(v.get("voice") or "")}
                                for k, v in (out["avatar"].get("agents") or {}).items() if isinstance(v, dict)}
     out["plugins"] = [{"name": p.name, "version": p.version, **p.public_info}
                       for p in request.app.state.plugins.values()]

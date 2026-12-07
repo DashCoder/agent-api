@@ -22,7 +22,8 @@ DEFAULT_SITE = {
         "idleVideos": [],
         "talkVideos": [],
         # An agent's own face, e.g. {"kpi": {"posterUrl": …, "idleVideos": […], "talkVideos": […]}}. An agent without
-        # one (or with everything empty) uses the face above. Voice and the live avatar settings are shared.
+        # one (or with everything empty) uses the face above. "voice" is its own voice (empty: the voice below); its own
+        # live face is in simliFaces.
         "agents": {},
         "speakReplies": False,
         # Clips move on their own (muted) when the page opens; the play button adds the voice

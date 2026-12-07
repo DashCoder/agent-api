@@ -144,18 +144,21 @@ def check_agent(request: Request, agent: str) -> None:
 
 
 def face(avatar: dict, agent: str) -> dict:
-    """The face being changed: the site's, or one agent's own (empty until it has one)."""
+    """The face being changed: the site's, or one agent's own. An agent without its own starts from a copy of the
+    default face (what the Avatar page shows for it), so an upload adds to what the admin sees."""
     if not agent:
         return avatar
     own = (avatar.get("agents") or {}).get(agent) or {}
-    return {"posterUrl": own.get("posterUrl") or "", "idleVideos": list(own.get("idleVideos") or []),
-            "talkVideos": list(own.get("talkVideos") or [])}
+    src = own if any(own.get(k) for k in FACE_KEYS) else avatar
+    return {"posterUrl": src.get("posterUrl") or "", "idleVideos": list(src.get("idleVideos") or []),
+            "talkVideos": list(src.get("talkVideos") or [])}
 
 
 def put_face(avatar: dict, agent: str, new: dict) -> dict:
     if not agent:
         return new
-    return {**avatar, "agents": {**(avatar.get("agents") or {}), agent: {k: new.get(k) for k in FACE_KEYS}}}
+    agents = avatar.get("agents") or {}
+    return {**avatar, "agents": {**agents, agent: {**(agents.get(agent) or {}), **{k: new.get(k) for k in FACE_KEYS}}}}
 
 
 def make_picture(exe: str, src: Path, dst: Path) -> None:

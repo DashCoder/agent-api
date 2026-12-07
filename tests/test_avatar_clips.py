@@ -109,9 +109,9 @@ def test_an_agent_can_have_its_own_face(tmp_path):
         r = c.post("/api/admin/avatar/clips", files={"file": ("v.mp4", f, "video/mp4")}, data={"kind": "talk", "agent": "demo"})
     assert r.status_code == 200, r.text
     clip, pic = r.json()["url"], r.json()["posterUrl"]
-    assert pic                                                        # the agent's own picture from its first clip
+    assert pic                                                        # the default was the placeholder: a frame of the clip
     avatar = c.get("/api/config").json()["avatar"]
-    assert avatar["agents"]["demo"] == {"posterUrl": pic, "idleVideos": [], "talkVideos": [clip]}
+    assert avatar["agents"]["demo"] == {"posterUrl": pic, "idleVideos": [], "talkVideos": [clip], "voice": ""}
     assert avatar["talkVideos"] == [] and avatar["posterUrl"] == "/avatar/poster.svg"     # the site's face is unchanged
     with open(src, "rb") as f:
         assert c.post("/api/admin/avatar/clips", files={"file": ("v.mp4", f, "video/mp4")},
