@@ -86,3 +86,17 @@ def test_toggle_and_remove(tmp_path):
     (apps / "jobs" / f"{j['id']}.json").write_text(json.dumps({**j, "status": "done"}))
     assert c.post("/api/admin/plugins/myext/remove").json()["action"] == "remove"
     assert c.get("/api/admin/plugins/jobs/../x").status_code == 404
+
+
+def test_every_installed_plugin_can_be_updated_from_git(tmp_path):
+    c, apps = setup(tmp_path)
+    login(c)
+    (apps / "plugins.conf").write_text("myext|my-ext|myext|Mine|file:///x|main|abc\n")
+    (apps / "my-ext").mkdir()
+    j = c.post("/api/admin/plugins/kpi/update").json()                     # a built-in agent
+    assert (j["action"], j["name"], j["title"]) == ("update", "kpi", "Kai: KPIs and targets from Gmail")
+    assert c.post("/api/admin/plugins/myext/update").status_code == 409    # one change at a time
+    (apps / "jobs" / f"{j['id']}.json").write_text(json.dumps({**j, "status": "done"}))
+    assert c.post("/api/admin/plugins/myext/update").json()["action"] == "update"   # a plugin from git
+    assert c.post("/api/admin/plugins/coding/update").status_code == 400   # not installed here
+    assert c.post("/api/admin/plugins/nope/update").status_code == 404

@@ -29,10 +29,14 @@ def _own_session(db: DB, session_id: str, owner: str) -> dict:
 
 def agent_of(request: Request, agent: str | None) -> dict | None:
     """An installed agent the visitor chat can talk as (?agent=kpi): its name and what it does."""
-    p = request.app.state.plugins.get(agent or "")
+    return agent_of_app(request.app, agent)
+
+
+def agent_of_app(app, agent: str | None) -> dict | None:
+    p = app.state.plugins.get(agent or "")
     if not p:
         return None
-    tools = sorted(n for n, (owner, _) in request.app.state.mcp_tools.items() if owner == p.name)
+    tools = sorted(n for n, (owner, _) in app.state.mcp_tools.items() if owner == p.name)
     return {"id": p.name, "name": p.public_info.get("agentName") or p.name.title(),
             "hint": p.public_info.get("assistantHint", ""), "tools": tools, "rules": p.mcp_instructions or ""}
 

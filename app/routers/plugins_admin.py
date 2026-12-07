@@ -297,6 +297,19 @@ def toggle(key: str, body: ToggleIn, request: Request, s: Settings = Depends(get
     return _queue(s, request, "enable" if body.enabled else "disable", name=key)
 
 
+@router.post("/{key}/update")
+def update(key: str, request: Request, s: Settings = Depends(get_settings)):
+    """Bring one agent or plugin to the latest code of its branch in git (a backup first, rolled back if unhealthy).
+    A plugin pinned to a commit is moved to the tip of its branch."""
+    rows = {k: (r, t) for k, r, _, t in BUILTIN} | {e["key"]: (e["repo"], e["title"]) for e in custom_entries(s)}
+    if key not in rows:
+        raise HTTPException(404, f"No plugin {key} on this machine")
+    repo, title = rows[key]
+    if not (apps(s) / repo).exists():
+        raise HTTPException(400, f"{title} isn't installed on this machine: turn it on first.")
+    return _queue(s, request, "update", name=key, title=title)
+
+
 @router.post("/{key}/remove")
 def remove(key: str, request: Request, s: Settings = Depends(get_settings)):
     if key not in {e["key"] for e in custom_entries(s)}:
