@@ -27,8 +27,9 @@ PROVIDERS = {
 }
 SUGGESTIONS = {
     "ollama": ["qwen3:14b", "qwen3:8b", "qwen2.5-coder:14b", "gemma3:12b", "llama3.1:8b"],
-    "openrouter": ["anthropic/claude-sonnet-4.5", "qwen/qwen3-coder", "deepseek/deepseek-chat-v3.1",
-                   "moonshotai/kimi-k2", "google/gemini-2.5-flash", "openai/gpt-4.1-mini"],
+    # December 2026 (OpenRouter retires older models; a 404 "no longer available" means pick another here)
+    "openrouter": ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna",
+                   "google/gemini-3.8-flash", "deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3"],
     "bedrock": ["eu.anthropic.claude-sonnet-4-5-20250929-v1:0", "eu.anthropic.claude-haiku-4-5-20251001-v1:0"],
 }
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,160}$")

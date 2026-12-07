@@ -41,7 +41,9 @@ critical: a reply that sounds good but invents data or ignores the question fail
 
 def register(app: FastAPI) -> None:
     s = app.state.settings
-    default = ({"provider": "openrouter", "model": "google/gemini-2.5-flash"} if s.openrouter_api_key
+    # A strong model from another lab than the agents' local Qwen: judges are biased towards their own family.
+    # Claude Sonnet 5.5 costs about 1p per eval; change it on Model & tools.
+    default = ({"provider": "openrouter", "model": "anthropic/claude-sonnet-5.5"} if s.openrouter_api_key
                else {"provider": "ollama", "model": getattr(s, "direct_model", "") or "qwen3:8b"})
     llm.register(app, JUDGE, name="Eval judge", uses="Scores agents' replies on the Plugins page (LLM-as-a-judge)",
                  default=default)

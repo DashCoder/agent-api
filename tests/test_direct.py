@@ -188,7 +188,7 @@ def test_chat_box_picks_local_or_openrouter(tmp_path):
     for model in ("openrouter", "local", None):
         r = c.post(f"/api/chat/sessions/{sid}/stream", json={"text": "hi", "model": model})
         assert r.status_code == 200
-    assert seen == [("openrouter.ai", "google/gemini-2.5-flash"), ("ollama", "qwen3.6:35b-a3b"),
+    assert seen == [("openrouter.ai", "anthropic/claude-haiku-5.5"), ("ollama", "qwen3.6:35b-a3b"),
                     ("ollama", "qwen3.6:35b-a3b")]
     assert c.put("/api/admin/models/chat-cloud", json={"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5"}).status_code == 200
     c.post(f"/api/chat/sessions/{sid}/stream", json={"text": "hi", "model": "openrouter"})

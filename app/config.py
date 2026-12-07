@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # Let a local model think before it answers (Ollama). Off: on a CPU server thinking first delays the reply by a
     # minute or more; the tools still give it the facts.
     direct_think: bool = False
-    direct_cloud_model: str = "google/gemini-2.5-flash"   # "OpenRouter" in the chat box (changeable on Model & tools)
+    direct_cloud_model: str = "anthropic/claude-haiku-5.5"   # "OpenRouter" in the chat box (changeable on Model & tools)
     hermes_api_url: str = "http://127.0.0.1:8642"
     hermes_api_key: str = ""
     hermes_model: str = "hermes-agent"

@@ -38,7 +38,7 @@ def test_default_prompt_save_and_reset(c):
     assert c.get("/api/admin/evals/demo").status_code == 401
     login(c)
     e = c.get("/api/admin/evals/demo").json()
-    assert e["prompt"] and "invent" in e["criteria"] and not e["custom"] and e["judge"].startswith("google/gemini")
+    assert e["prompt"] and "invent" in e["criteria"] and not e["custom"] and e["judge"].startswith("anthropic/claude-sonnet-5.5")
     e = c.put("/api/admin/evals/demo", json={"prompt": "List my notes", "criteria": "Lists notes."}).json()
     assert (e["prompt"], e["criteria"], e["custom"]) == ("List my notes", "Lists notes.", True)
     e = c.delete("/api/admin/evals/demo").json()
