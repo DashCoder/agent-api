@@ -131,6 +131,42 @@ async def upload_clip(request: Request, file: UploadFile = File(...),
     return {"url": url, "kind": kind, "seconds": seconds, "posterUrl": poster_url}
 
 
+IMAGE_MB = 15
+
+
+def make_picture(exe: str, src: Path, dst: Path) -> None:
+    """Any photo → a 720 × 720 JPEG for the round avatar: cropped to a square, a little above the middle (where a
+    face usually is), turned the right way up, and without its metadata (location etc.)."""
+    r = subprocess.run([exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-frames:v", "1",
+                        "-vf", "scale=720:720:force_original_aspect_ratio=increase,crop=720:720:(iw-720)/2:(ih-720)/4",
+                        "-map_metadata", "-1", "-q:v", "3", str(dst)], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
+        raise HTTPException(status_code=400, detail="That file doesn't look like a picture (use a JPG, PNG or WebP).")
+
+
+@router.post("/admin/avatar/poster", dependencies=[Depends(require_admin)])
+async def upload_poster(request: Request, file: UploadFile = File(...), db: DB = Depends(get_db)) -> dict[str, Any]:
+    """A photo becomes the avatar's picture (the "poster": shown before and while clips load, and without clips)."""
+    exe = ffmpeg()
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "upload"
+        size = 0
+        with raw.open("wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > IMAGE_MB * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail=f"The picture is larger than {IMAGE_MB} MB.")
+                f.write(chunk)
+        name = f"poster_{secrets.token_hex(4)}.jpg"
+        await asyncio.to_thread(make_picture, exe, raw, folder(request) / name)
+    url = f"/api/avatar/clips/{name}"
+    site = db.get_setting("site", {})
+    site["avatar"] = {**get_site(db)["avatar"], "posterUrl": url}
+    db.set_setting("site", site)
+    db.audit("admin", "avatar.poster", name, filename=(file.filename or "")[:120])
+    return {"posterUrl": url}
+
+
 @router.get("/avatar/clips/{name}")
 def get_clip(name: str, request: Request):
     if not NAME.match(name):

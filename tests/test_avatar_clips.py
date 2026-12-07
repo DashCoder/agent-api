@@ -71,3 +71,28 @@ def test_bad_files_are_explained(client, tmp_path):
     assert r.status_code == 400 and "too short" in r.json()["detail"]
     assert client.get("/api/avatar/clips/../app.db").status_code == 404
     assert client.get("/api/avatar/clips/secret.txt").status_code == 404
+
+
+def test_upload_a_picture_as_the_poster(client, tmp_path):
+    photo = tmp_path / "me.png"
+    subprocess.run([ffmpeg(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=600x900", "-frames:v", "1",
+                    str(photo)], check=True)
+    with open(photo, "rb") as f:
+        assert client.post("/api/admin/avatar/poster", files={"file": ("me.png", f, "image/png")}).status_code == 401
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret"})
+    with open(photo, "rb") as f:
+        r = client.post("/api/admin/avatar/poster", files={"file": ("me.png", f, "image/png")})
+    assert r.status_code == 200, r.text
+    url = r.json()["posterUrl"]
+    assert re.fullmatch(r"/api/avatar/clips/poster_[a-f0-9]{8}\.jpg", url)
+    assert client.get("/api/admin/settings").json()["avatar"]["posterUrl"] == url
+    img = client.get(url)
+    assert img.headers["content-type"] == "image/jpeg"
+    saved = tmp_path / "poster.jpg"
+    saved.write_bytes(img.content)
+    assert "720x720" in info(saved)                                   # square for the round picture
+    junk = tmp_path / "notes.png"
+    junk.write_text("not a picture")
+    with open(junk, "rb") as f:
+        r = client.post("/api/admin/avatar/poster", files={"file": ("notes.png", f, "image/png")})
+    assert r.status_code == 400 and "doesn't look like a picture" in r.json()["detail"]
