@@ -101,7 +101,8 @@ def poster(exe: str, clip: Path, dst: Path) -> bool:
 async def upload_clip(request: Request, file: UploadFile = File(...),
                       kind: Literal["idle", "talk"] = Form(...),
                       shape: Literal["square", "wide", "tall"] = Form("square"),
-                      skip: float = Form(0.5), db: DB = Depends(get_db)) -> dict[str, Any]:
+                      skip: float = Form(0.5), agent: str = Form(""), db: DB = Depends(get_db)) -> dict[str, Any]:
+    check_agent(request, agent)
     exe = ffmpeg()
     out_dir = folder(request)
     with tempfile.TemporaryDirectory() as tmp:
@@ -117,7 +118,8 @@ async def upload_clip(request: Request, file: UploadFile = File(...),
         seconds = await asyncio.to_thread(make_loop, exe, raw, out_dir / name, skip=skip, shape=shape)
     url = f"/api/avatar/clips/{name}"
     site = db.get_setting("site", {})
-    avatar = dict(get_site(db)["avatar"])
+    full = dict(get_site(db)["avatar"])
+    avatar = face(full, agent)
     key = "idleVideos" if kind == "idle" else "talkVideos"
     avatar[key] = [*avatar.get(key, []), url]
     poster_url = None
@@ -125,13 +127,35 @@ async def upload_clip(request: Request, file: UploadFile = File(...),
         pname = f"poster_{secrets.token_hex(4)}.jpg"
         if await asyncio.to_thread(poster, exe, out_dir / name, out_dir / pname):
             poster_url = avatar["posterUrl"] = f"/api/avatar/clips/{pname}"
-    site["avatar"] = avatar
+    site["avatar"] = put_face(full, agent, avatar)
     db.set_setting("site", site)
-    db.audit("admin", "avatar.clip", name, kind=kind, shape=shape, seconds=seconds, filename=(file.filename or "")[:120])
+    db.audit("admin", "avatar.clip", name, kind=kind, shape=shape, seconds=seconds, agent=agent or "default",
+             filename=(file.filename or "")[:120])
     return {"url": url, "kind": kind, "seconds": seconds, "posterUrl": poster_url}
 
 
 IMAGE_MB = 15
+FACE_KEYS = ("posterUrl", "idleVideos", "talkVideos")
+
+
+def check_agent(request: Request, agent: str) -> None:
+    if agent and agent not in request.app.state.plugins:
+        raise HTTPException(status_code=400, detail=f"There's no agent called {agent} here.")
+
+
+def face(avatar: dict, agent: str) -> dict:
+    """The face being changed: the site's, or one agent's own (empty until it has one)."""
+    if not agent:
+        return avatar
+    own = (avatar.get("agents") or {}).get(agent) or {}
+    return {"posterUrl": own.get("posterUrl") or "", "idleVideos": list(own.get("idleVideos") or []),
+            "talkVideos": list(own.get("talkVideos") or [])}
+
+
+def put_face(avatar: dict, agent: str, new: dict) -> dict:
+    if not agent:
+        return new
+    return {**avatar, "agents": {**(avatar.get("agents") or {}), agent: {k: new.get(k) for k in FACE_KEYS}}}
 
 
 def make_picture(exe: str, src: Path, dst: Path) -> None:
@@ -145,8 +169,10 @@ def make_picture(exe: str, src: Path, dst: Path) -> None:
 
 
 @router.post("/admin/avatar/poster", dependencies=[Depends(require_admin)])
-async def upload_poster(request: Request, file: UploadFile = File(...), db: DB = Depends(get_db)) -> dict[str, Any]:
+async def upload_poster(request: Request, file: UploadFile = File(...), agent: str = Form(""),
+                        db: DB = Depends(get_db)) -> dict[str, Any]:
     """A photo becomes the avatar's picture (the "poster": shown before and while clips load, and without clips)."""
+    check_agent(request, agent)
     exe = ffmpeg()
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "upload"
@@ -161,9 +187,10 @@ async def upload_poster(request: Request, file: UploadFile = File(...), db: DB =
         await asyncio.to_thread(make_picture, exe, raw, folder(request) / name)
     url = f"/api/avatar/clips/{name}"
     site = db.get_setting("site", {})
-    site["avatar"] = {**get_site(db)["avatar"], "posterUrl": url}
+    full = dict(get_site(db)["avatar"])
+    site["avatar"] = put_face(full, agent, {**face(full, agent), "posterUrl": url})
     db.set_setting("site", site)
-    db.audit("admin", "avatar.poster", name, filename=(file.filename or "")[:120])
+    db.audit("admin", "avatar.poster", name, agent=agent or "default", filename=(file.filename or "")[:120])
     return {"posterUrl": url}
 
 

@@ -96,3 +96,26 @@ def test_upload_a_picture_as_the_poster(client, tmp_path):
     with open(junk, "rb") as f:
         r = client.post("/api/admin/avatar/poster", files={"file": ("notes.png", f, "image/png")})
     assert r.status_code == 400 and "doesn't look like a picture" in r.json()["detail"]
+
+
+def test_an_agent_can_have_its_own_face(tmp_path):
+    from tests.test_plugins import plugin as demo
+    s = Settings(hermes_mode="mock", data_dir=tmp_path, admin_password="secret", mock_delay_s=0, secret_key="t",
+                 _env_file=None)
+    c = TestClient(create_app(s, plugins=[demo]))
+    c.post("/api/auth/login", json={"username": "admin", "password": "secret"})
+    src = video(tmp_path)
+    with open(src, "rb") as f:
+        r = c.post("/api/admin/avatar/clips", files={"file": ("v.mp4", f, "video/mp4")}, data={"kind": "talk", "agent": "demo"})
+    assert r.status_code == 200, r.text
+    clip, pic = r.json()["url"], r.json()["posterUrl"]
+    assert pic                                                        # the agent's own picture from its first clip
+    avatar = c.get("/api/config").json()["avatar"]
+    assert avatar["agents"]["demo"] == {"posterUrl": pic, "idleVideos": [], "talkVideos": [clip]}
+    assert avatar["talkVideos"] == [] and avatar["posterUrl"] == "/avatar/poster.svg"     # the site's face is unchanged
+    with open(src, "rb") as f:
+        assert c.post("/api/admin/avatar/clips", files={"file": ("v.mp4", f, "video/mp4")},
+                      data={"kind": "idle", "agent": "nope"}).status_code == 400
+    # back to the shared face: empty values
+    c.put("/api/admin/settings", json={"avatar": {"agents": {"demo": {"posterUrl": "", "idleVideos": [], "talkVideos": []}}}})
+    assert c.get("/api/config").json()["avatar"]["agents"]["demo"]["talkVideos"] == []
