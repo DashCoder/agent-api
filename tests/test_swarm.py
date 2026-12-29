@@ -222,3 +222,35 @@ def test_prompt_helper(c):
     r = c.post("/api/admin/swarm/help", json={"title": "HL7 v2 Practise quiz", "resources": ["https://hl7.org"]}).json()
     assert "[check]" in r["prompt"] and r["model"].startswith("anthropic/claude-haiku")
     assert "https://hl7.org" in c.asked[-1]["messages"][1]["content"]
+
+
+def test_commit_facts_are_read_for_the_approval_card():
+    from app.routers.swarm import facts
+    reply = ("Done! I committed the quiz.\n\n**REPO:** DashCoder/hl7-quiz\nBRANCH: `swarm/hl7-v2-practise-quiz`\n"
+             "COMMIT: 3f9c2ab\nPULL REQUEST: https://github.com/DashCoder/hl7-quiz/pull/12\nFILES:\n- index.html\n"
+             "- schema.sql\n")
+    f = facts(reply)
+    assert f == {"repo": "DashCoder/hl7-quiz", "branch": "swarm/hl7-v2-practise-quiz", "commit": "3f9c2ab",
+                 "pr": "https://github.com/DashCoder/hl7-quiz/pull/12", "files": ["index.html", "schema.sql"]}
+    loose = facts("I pushed branch `feat/quiz` and opened https://github.com/a/b/pull/3 for review.")
+    assert loose == {"branch": "feat/quiz", "pr": "https://github.com/a/b/pull/3"}
+    assert facts("BRANCH: <branch name>\nURL: n/a") == {}
+    d = facts("ENVIRONMENT: staging\nURL: https://quiz.staging.example\nROLLBACK: redeploy commit 1a2b3c4")
+    assert d["environment"] == "staging" and d["url"].startswith("https://") and "1a2b3c4" in d["rollback"]
+
+
+def test_old_commit_prompts_ask_for_the_facts(tmp_path):
+    from app.routers.swarm import OLD_COMMIT
+    c = make(tmp_path, [plugin])
+    login(c)
+    c.get("/api/admin/swarm")
+    db = c.app.state.db
+    board = db.get_setting("swarm.board")
+    commit = next(s for s in board["goals"][0]["steps"] if s["title"] == "Commit")
+    commit["prompt"] = OLD_COMMIT
+    board["version"] = 2
+    db.set_setting("swarm.board", board)
+    c2 = make(tmp_path, [plugin])
+    login(c2)
+    st = next(s for s in c2.get("/api/admin/swarm").json()["goals"][0]["steps"] if s["title"] == "Commit")
+    assert "BRANCH: <branch name>" in st["prompt"] and "PULL REQUEST:" in st["prompt"]

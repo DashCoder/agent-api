@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any, Literal
 
@@ -42,6 +43,18 @@ WAITING = ("review", "approval")
 OUTPUT_MAX = 40_000      # characters of a step's result kept
 CONTEXT_MAX = 4_000      # characters of each earlier step's result given to the next steps
 
+OLD_COMMIT = ("Commit the work from the earlier steps to git: make a branch named after the goal, add the files, commit "
+              "with a clear message and open a pull request. Don't merge it. Reply with the branch, the files changed and "
+              "the pull request link.")
+OLD_DEPLOY = ("Deploy the committed version to the preview (staging) environment, not production. Check it loads, then "
+              "reply with its address, what was deployed (branch and commit) and how to roll it back.")
+# The person approves these steps, so they must see exactly what was done: the board reads these lines.
+COMMIT_FACTS = ("\n\nEnd your reply with exactly these lines (the board shows them to the person who approves):\n"
+                "REPO: <owner/name>\nBRANCH: <branch name>\nCOMMIT: <commit id>\nPULL REQUEST: <link>\n"
+                "FILES:\n- <each file changed>")
+DEPLOY_FACTS = ("\n\nEnd your reply with exactly these lines (the board shows them to the person who approves):\n"
+                "ENVIRONMENT: <e.g. staging>\nURL: <address>\nBRANCH: <branch>\nCOMMIT: <commit id>\n"
+                "ROLLBACK: <how to undo it>")
 TEMPLATES: list[dict[str, Any]] = [
     {"title": "Research", "kind": "agent", "prompt": (
         "Research what this goal needs: who it's for, good existing examples, the facts it must get right, risks "
@@ -63,13 +76,8 @@ TEMPLATES: list[dict[str, Any]] = [
     {"title": "Write draft", "kind": "agent", "prompt": "Write the full first draft from the outline and the goal."},
     {"title": "Review and improve", "kind": "agent", "prompt": (
         "Review the latest result against the goal. List what's weak, then give the improved version in full.")},
-    {"title": "Commit", "kind": "agent", "review": True, "prompt": (
-        "Commit the work from the earlier steps to git: make a branch named after the goal, add the files, commit "
-        "with a clear message and open a pull request. Don't merge it. Reply with the branch, the files changed and "
-        "the pull request link.")},
-    {"title": "Deploy", "kind": "agent", "review": True, "prompt": (
-        "Deploy the committed version to the preview (staging) environment, not production. Check it loads, then "
-        "reply with its address, what was deployed (branch and commit) and how to roll it back.")},
+    {"title": "Commit", "kind": "agent", "review": True, "prompt": OLD_COMMIT + COMMIT_FACTS},
+    {"title": "Deploy", "kind": "agent", "review": True, "prompt": OLD_DEPLOY + DEPLOY_FACTS},
 ]
 SEEDS: list[dict[str, Any]] = [
     {"title": "HL7 v2 Practise quiz",
@@ -131,7 +139,7 @@ def _step(t: dict[str, Any] | str) -> dict[str, Any]:
     return {"id": new_id()[:10], "title": t["title"], "prompt": t.get("prompt", ""), "agent": t.get("agent", ""),
             "kind": t.get("kind", "agent"), "review": bool(t.get("review", False)), "status": "idle", "output": "",
             "progress": [], "error": None, "approval": None, "verdict": None, "feedback": "", "runs": 0,
-            "startedAt": None, "finishedAt": None, "log": [], "activity": None}
+            "startedAt": None, "finishedAt": None, "log": [], "activity": None, "facts": {}}
 
 
 def _goal(g: dict[str, Any], order: int, seed: bool = False) -> dict[str, Any]:
@@ -156,9 +164,17 @@ def board(app: FastAPI) -> dict[str, Any]:
                 at = titles.index("Preview and LLM as a judge") + 1 if "Preview and LLM as a judge" in titles else len(titles)
                 g["steps"][at:at] = [_step("Commit"), _step("Deploy")]
         b["version"] = 2
+    if b["version"] < 3:                     # v3: Commit and Deploy say exactly what they did (branch, PR, files…)
+        for g in b["goals"]:
+            for st in g["steps"]:
+                if st["prompt"] in (OLD_COMMIT, OLD_DEPLOY):
+                    st["prompt"] += COMMIT_FACTS if st["prompt"] == OLD_COMMIT else DEPLOY_FACTS
+        b["version"] = 3
     for g in b["goals"]:                     # nothing runs after a restart
         g["auto"], g["until"] = False, None
         for st in g["steps"]:
+            if "facts" not in st and st.get("kind") == "agent":     # steps that ended before the board read facts
+                st["facts"] = facts(st.get("output", ""))
             if st["status"] in BUSY:
                 st.update(status="stopped", error="Stopped: the server restarted while it ran.")
     app.state.swarm = b
@@ -474,6 +490,7 @@ async def approve_step(gid: str, sid: str, body: ApproveIn, request: Request):
                     f"{ask.get('prompt', '')}\n{note}").strip()[-OUTPUT_MAX:]
     st["approval"] = None
     st["finishedAt"] = time.time()
+    st["facts"] = facts(st["output"])
     if body.approve:
         st["status"] = "review" if st["review"] else "done"
         _after(app, g, st, security.caller_of(request))
@@ -607,6 +624,33 @@ def _mins(sec: float) -> str:
     return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
 
 
+FACT_LINES = {"repo": r"repo(?:sitory)?", "branch": r"branch", "commit": r"commit(?: id| sha)?", "pr": r"pull request|pr",
+              "environment": r"environment", "url": r"url|address", "rollback": r"roll ?back"}
+PR_URL = re.compile(r"https?://[^\s)>\]]*/pull(?:s|-requests)?/\d+", re.I)
+
+
+def facts(text: str) -> dict[str, Any]:
+    """What a Commit/Deploy step says it did — branch, commit, pull request, files, address — for the approval card."""
+    out: dict[str, Any] = {}
+    clean = re.sub(r"[*_`]", "", text or "")
+    for key, label in FACT_LINES.items():
+        m = re.search(rf"^[\s>#-]*(?:{label})\s*:\s*(.+?)\s*$", clean, re.I | re.M)
+        if m and not re.fullmatch(r"<.*>|n/?a|none|-", m.group(1).strip(), re.I):
+            out[key] = m.group(1).strip()[:300]
+    if "pr" not in out or not out["pr"].startswith("http"):
+        m = PR_URL.search(text or "")
+        if m:
+            out["pr"] = m.group(0)
+    if "branch" not in out:                   # "…on branch `swarm/hl7-quiz`…"
+        m = re.search(r"branch\W{0,4}`([^`\s]{2,120})`", text or "", re.I)
+        if m:
+            out["branch"] = m.group(1)
+    m = re.search(r"^[\s#>*-]*files[^:\n]*:\s*\n((?:[ \t]*[-*][^\n]+\n?)+)", clean, re.I | re.M)
+    if m:
+        out["files"] = [re.sub(r"^[ \t]*[-*]\s*", "", x).strip() for x in m.group(1).splitlines() if x.strip()][:50]
+    return out
+
+
 def _cost_text(a: dict) -> str:
     if a.get("free"):
         return ", free (local model)"
@@ -631,7 +675,7 @@ def _recost(st: dict) -> None:
 
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
-              startedAt=time.time(), finishedAt=None, log=[], activity=None)
+              startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={})
     busy = sum(x["status"] == "running" for y in board(app)["goals"] for x in y["steps"])
     note(st, f"Queued (iteration {g.get('iteration', 1)}, run {st.get('runs', 0) + 1})" +
          (f": waiting for a free slot, {busy} of {app.state.settings.swarm_max_parallel} running" if
@@ -857,6 +901,7 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
         st.update(status="failed", error=security.redact(f"{e.__class__.__name__}: {e}", security.known_secrets(app)))
     finally:
         st["finishedAt"] = time.time()
+        st["facts"] = facts(st["output"]) if st["kind"] == "agent" else {}
         app.state.swarm_tasks.pop(st["id"], None)
         a = st.get("activity") or {}
         note(st, f"Ended: {LABEL_END.get(st['status'], st['status'])} after {_mins(st['finishedAt'] - (st['startedAt'] or st['finishedAt']))}"
