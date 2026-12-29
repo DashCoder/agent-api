@@ -579,6 +579,40 @@ async def iterate(gid: str, sid: str, body: IterateIn, request: Request):
     return view(app)
 
 
+class FixIn(BaseModel):
+    feedback: str = Field(min_length=3, max_length=4000)
+    until: str | None = Field(default=None, max_length=20)     # run the following steps again up to this one
+
+
+@router.post("/goals/{gid}/steps/{sid}/fix")
+async def fix_step(gid: str, sid: str, body: FixIn, request: Request):
+    """Fix an issue you found (e.g. in the preview), at any stage: this step runs again with your description of
+    the problem. By default the goal stops right after it so you can preview again; with `until`, the steps after
+    it (e.g. the judge and Commit) run again too, up to that step."""
+    app = request.app
+    g, target = _find(app, gid, sid)
+    if target["kind"] != "agent":
+        raise HTTPException(400, "Pick the step that made the work, not the judge.")
+    if any(st["status"] in BUSY for st in g["steps"]):
+        raise HTTPException(409, "Wait for the running steps, or stop them first.")
+    i = g["steps"].index(target)
+    stop = target
+    if body.until and body.until != target["id"]:
+        stop = next((st for st in g["steps"][i + 1:] if st["id"] == body.until), None)
+        if stop is None:
+            raise HTTPException(400, "“Up to” must be a step after the one that fixes it.")
+        for st in g["steps"][i + 1:g["steps"].index(stop) + 1]:      # these run again after the fix
+            st.update(status="idle", error=None, approval=None, progress=[])
+    g["iteration"] = g.get("iteration", 1) + 1
+    target["feedback"] = ("The person checking the result found this problem. Fix it, check the fix, and keep "
+                          "everything else that already works:\n" + body.feedback.strip())
+    g["auto"], g["until"] = True, stop["id"]
+    _start(app, g, target, security.caller_of(request))
+    app.state.db.audit(_who(request), "swarm.fix", f"{g['title']} · {target['title']}", until=stop["title"],
+                       iteration=g["iteration"])
+    return view(app)
+
+
 # -- running goals ----------------------------------------------------------------------------------------------
 @router.post("/goals/{gid}/run")
 async def run_goal(gid: str, request: Request):

@@ -279,3 +279,29 @@ def test_each_goal_has_its_own_repository_and_branch(tmp_path):
     assert "create it" not in brief(goal(b, hl7["title"]), commit, "DashCoder")
     new = c.post("/api/admin/swarm/goals", json={"title": "Chapter 2: the twist!"}).json()
     assert goal(new, "Chapter 2: the twist!")["code"]["repo"] == "Chapter-2-the-twist"
+
+
+def test_fix_an_issue_found_in_the_preview_at_any_stage(c):
+    login(c)
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+        ui = next(s for s in g["steps"] if s["title"] == "Build UI")
+        commit = next(s for s in g["steps"] if s["title"] == "Commit")
+        judge = next(s for s in g["steps"] if s["kind"] == "judge")
+        url = f"/api/admin/swarm/goals/{g['id']}/steps/{ui['id']}/fix"
+        assert c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/fix", json={"feedback": "xxx"}).status_code == 400
+        assert c.post(url, json={"feedback": "xxx", "until": g["steps"][0]["id"]}).status_code == 400   # must be after
+        # 1) fix, then stop so I can preview again
+        b = c.post(url, json={"feedback": "Answer buttons drop the first letter: 'ertical bar (|)'"}).json()
+        gg = goal(b, g["title"])
+        st = next(s for s in gg["steps"] if s["id"] == ui["id"])
+        assert "drop the first letter" in st["feedback"] and gg["until"] == ui["id"] and gg["iteration"] == 2
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == ui["id"])["status"] == "done")
+        gg = goal(b, g["title"])
+        assert not gg["auto"] and next(s for s in gg["steps"] if s["id"] == judge["id"])["status"] == "idle"
+        # 2) fix, then run the judge and Commit again
+        c.post(url, json={"feedback": "Same issue on the score page", "until": commit["id"]})
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == commit["id"])["status"] == "review")
+        gg = goal(b, g["title"])
+        assert next(s for s in gg["steps"] if s["id"] == judge["id"])["status"] == "done" and not gg["auto"]
+        assert next(s for s in gg["steps"] if s["title"] == "Deploy")["status"] == "idle"
