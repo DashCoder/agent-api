@@ -254,3 +254,28 @@ def test_old_commit_prompts_ask_for_the_facts(tmp_path):
     login(c2)
     st = next(s for s in c2.get("/api/admin/swarm").json()["goals"][0]["steps"] if s["title"] == "Commit")
     assert "BRANCH: <branch name>" in st["prompt"] and "PULL REQUEST:" in st["prompt"]
+
+
+def test_each_goal_has_its_own_repository_and_branch(tmp_path):
+    from app.routers.swarm import brief
+    c = make(tmp_path, [plugin], swarm_github_owner="DashCoder", swarm_github_agent="inagenticai")
+    login(c)
+    b = c.get("/api/admin/swarm").json()
+    hl7 = goal(b, "HL7 v2 Practise quiz")
+    assert hl7["code"] == {"owner": "", "repo": "HL7-v2-Practise-quiz", "branch": "swarm/hl7-v2-practise-quiz", "create": True}
+    assert b["github"] == {"owner": "DashCoder", "agent": "inagenticai", "protected": ["agent-api", "agent-ui", "inagentic-server"]}
+    commit = next(s for s in hl7["steps"] if s["title"] == "Commit")
+    assert "Where the code goes" in commit["prompt"] and "BRANCH:" in commit["prompt"]
+    text = brief(hl7, commit, "DashCoder")
+    assert "Repository: DashCoder/HL7-v2-Practise-quiz — if it doesn't exist yet, create it as a private repository" in text
+    assert "Branch for this work: swarm/hl7-v2-practise-quiz" in text and "not agent-api, agent-ui, inagentic-server" in text
+    url = f"/api/admin/swarm/goals/{hl7['id']}"
+    body = {"title": hl7["title"], "code": {"owner": "", "repo": "agent-ui", "branch": "x", "create": True}}
+    assert c.put(url, json=body).status_code == 400                                  # never the board's own code
+    assert c.put(url, json={**body, "code": {**body["code"], "repo": "quiz", "branch": "main"}}).status_code == 400
+    assert c.put(url, json={**body, "code": {**body["code"], "repo": "bad name"}}).status_code == 422
+    b = c.put(url, json={**body, "code": {"owner": "acme", "repo": "quiz", "branch": "feature/v2", "create": False}}).json()
+    assert goal(b, hl7["title"])["code"] == {"owner": "acme", "repo": "quiz", "branch": "feature/v2", "create": False}
+    assert "create it" not in brief(goal(b, hl7["title"]), commit, "DashCoder")
+    new = c.post("/api/admin/swarm/goals", json={"title": "Chapter 2: the twist!"}).json()
+    assert goal(new, "Chapter 2: the twist!")["code"]["repo"] == "Chapter-2-the-twist"

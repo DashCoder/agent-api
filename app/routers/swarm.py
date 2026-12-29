@@ -55,6 +55,10 @@ COMMIT_FACTS = ("\n\nEnd your reply with exactly these lines (the board shows th
 DEPLOY_FACTS = ("\n\nEnd your reply with exactly these lines (the board shows them to the person who approves):\n"
                 "ENVIRONMENT: <e.g. staging>\nURL: <address>\nBRANCH: <branch>\nCOMMIT: <commit id>\n"
                 "ROLLBACK: <how to undo it>")
+COMMIT_TASK = ("Commit the work from the earlier steps to the repository and branch under “Where the code goes” "
+               "(create the repository first if it doesn't exist and that section says so). Commit with a clear "
+               "message, push the branch and open a pull request into main. Don't merge it.")
+PROTECTED_REPOS = {"agent-ui", "agent-api", "inagentic-server"}   # the board's own code: builds never go there
 TEMPLATES: list[dict[str, Any]] = [
     {"title": "Research", "kind": "agent", "prompt": (
         "Research what this goal needs: who it's for, good existing examples, the facts it must get right, risks "
@@ -76,7 +80,7 @@ TEMPLATES: list[dict[str, Any]] = [
     {"title": "Write draft", "kind": "agent", "prompt": "Write the full first draft from the outline and the goal."},
     {"title": "Review and improve", "kind": "agent", "prompt": (
         "Review the latest result against the goal. List what's weak, then give the improved version in full.")},
-    {"title": "Commit", "kind": "agent", "review": True, "prompt": OLD_COMMIT + COMMIT_FACTS},
+    {"title": "Commit", "kind": "agent", "review": True, "prompt": COMMIT_TASK + COMMIT_FACTS},
     {"title": "Deploy", "kind": "agent", "review": True, "prompt": OLD_DEPLOY + DEPLOY_FACTS},
 ]
 SEEDS: list[dict[str, Any]] = [
@@ -142,8 +146,20 @@ def _step(t: dict[str, Any] | str) -> dict[str, Any]:
             "startedAt": None, "finishedAt": None, "log": [], "activity": None, "facts": {}}
 
 
+def slug(title: str, lower: bool = False) -> str:
+    """“HL7 v2 Practise quiz” → HL7-v2-Practise-quiz (a repository name), or hl7-v2-practise-quiz."""
+    out = re.sub(r"[^A-Za-z0-9._]+", "-", title).strip("-.")[:80] or "swarm-build"
+    return out.lower() if lower else out
+
+
+def default_code(title: str) -> dict[str, Any]:
+    """Where a goal's code goes: a new repository of its own (never agent-ui), on a branch for review."""
+    return {"owner": "", "repo": slug(title), "branch": f"swarm/{slug(title, True)}", "create": True}
+
+
 def _goal(g: dict[str, Any], order: int, seed: bool = False) -> dict[str, Any]:
     return {"id": new_id()[:10], "title": g["title"], "description": g.get("description", ""),
+            "code": dict(g.get("code") or default_code(g["title"])),
             "prompt": g.get("prompt", ""), "resources": list(g.get("resources") or []), "archived": False,
             "order": order, "seed": seed, "auto": False, "until": None, "iteration": 1, "createdAt": time.time(),
             "steps": [_step(t) for t in g.get("steps") or []]}
@@ -170,6 +186,13 @@ def board(app: FastAPI) -> dict[str, Any]:
                 if st["prompt"] in (OLD_COMMIT, OLD_DEPLOY):
                     st["prompt"] += COMMIT_FACTS if st["prompt"] == OLD_COMMIT else DEPLOY_FACTS
         b["version"] = 3
+    if b["version"] < 4:                     # v4: each goal has its own repository; Commit uses it
+        for g in b["goals"]:
+            g.setdefault("code", default_code(g["title"]))
+            for st in g["steps"]:
+                if st["prompt"] == OLD_COMMIT + COMMIT_FACTS:
+                    st["prompt"] = COMMIT_TASK + COMMIT_FACTS
+        b["version"] = 4
     for g in b["goals"]:                     # nothing runs after a restart
         g["auto"], g["until"] = False, None
         for st in g["steps"]:
@@ -227,6 +250,8 @@ def view(app: FastAPI) -> dict[str, Any]:
     count["cost"] = round(sum(g["spent"]["cost"] or 0 for g in goals if not g["archived"]), 5)
     return {"goals": [g for g in goals if not g["archived"]], "archived": [g for g in goals if g["archived"]],
             "agents": agents(app), "templates": TEMPLATES, "counts": count,
+            "github": {"owner": app.state.settings.swarm_github_owner, "agent": app.state.settings.swarm_github_agent,
+                       "protected": sorted(PROTECTED_REPOS)},
             "maxParallel": app.state.settings.swarm_max_parallel}
 
 
@@ -266,8 +291,16 @@ async def run_detail(rid: str, request: Request):
 
 
 # -- goals ------------------------------------------------------------------------------------------------------
+class CodeIn(BaseModel):
+    owner: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_.-]*$")
+    repo: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
+    branch: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9_./-]+$")
+    create: bool = True
+
+
 class GoalIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
+    code: CodeIn | None = None
     description: str = Field(default="", max_length=4000)
     prompt: str = Field(default="", max_length=12000)
     resources: list[str] = Field(default_factory=list, max_length=30)
@@ -275,8 +308,16 @@ class GoalIn(BaseModel):
 
 
 def _clean(body: GoalIn) -> dict[str, Any]:
-    return {"title": body.title.strip(), "description": body.description.strip(), "prompt": body.prompt.strip(),
-            "resources": [r.strip()[:500] for r in body.resources if r.strip()]}
+    out = {"title": body.title.strip(), "description": body.description.strip(), "prompt": body.prompt.strip(),
+           "resources": [r.strip()[:500] for r in body.resources if r.strip()]}
+    if body.code:
+        code = body.code.model_dump()
+        if code["repo"].lower() in PROTECTED_REPOS:
+            raise HTTPException(400, f"{code['repo']} is this board's own code. Builds go to a repository of their own.")
+        if code["branch"] in ("main", "master"):
+            raise HTTPException(400, "Use a branch for review, not main: the agent opens a pull request into main.")
+        out["code"] = code
+    return out
 
 
 def _next_order(app: FastAPI) -> int:
@@ -700,7 +741,7 @@ def _after(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     _start(app, g, nxt, caller)
 
 
-def brief(g: dict, st: dict) -> str:
+def brief(g: dict, st: dict, default_owner: str = "") -> str:
     """What the step's agent is asked: the goal, what earlier steps made, then its own task."""
     parts = [f"You're one of several AI agents working on a goal, step by step. Your step: “{st['title']}”.",
              f"\n# Main goal: {g['title']}"]
@@ -710,6 +751,16 @@ def brief(g: dict, st: dict) -> str:
         parts.append(f"\n## What the goal asks\n{g['prompt']}")
     if g["resources"]:
         parts.append("\n## Linked resources\n" + "\n".join(f"- {r}" for r in g["resources"]))
+    code = g.get("code")
+    if code and st["kind"] == "agent":
+        code = {**code, "owner": code.get("owner") or default_owner}
+        where = f"{code['owner']}/{code['repo']}" if code["owner"] else f"{code['repo']} (under the GitHub account you're signed in with)"
+        parts.append("\n## Where the code goes\n"
+                     f"- Repository: {where}" + (" — if it doesn't exist yet, create it as a private repository "
+                                                 "with a README on main" if code.get("create") else "") +
+                     f"\n- Branch for this work: {code['branch']} (from main), merged only through a reviewed pull request"
+                     "\n- Never commit to, push to or change any other repository — in particular not "
+                     + ", ".join(sorted(PROTECTED_REPOS)) + ".")
     earlier = [x for x in g["steps"][:g["steps"].index(st)] if x["output"] and x["status"] in ("done", "review")]
     if earlier:
         parts.append("\n## Results of the earlier steps")
@@ -737,7 +788,7 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     turn = "swarm-" + new_id()[:8]
     app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
     reply: list[str] = []
-    prompt = brief(g, st)
+    prompt = brief(g, st, app.state.settings.swarm_github_owner)
     note(st, f"Sent the task: {len(prompt):,} characters (about {len(prompt) // 4:,} tokens) with the goal and "
              f"{sum(1 for x in g['steps'][:g['steps'].index(st)] if x['output'])} earlier results")
     started = time.time()
