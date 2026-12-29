@@ -95,15 +95,64 @@ def test_run_goal_goes_step_by_step_and_judge_scores(c):
     login(c)
     with c:
         g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+        titles = [s["title"] for s in g["steps"]]
+        assert titles.index("Commit") == titles.index("Preview and LLM as a judge") + 1 and "Deploy" in titles
         b = c.post(f"/api/admin/swarm/goals/{g['id']}/run").json()
         assert goal(b, g["title"])["auto"] and goal(b, g["title"])["steps"][0]["status"] in ("queued", "running", "done")
-        b = wait(c, lambda b: all(s["status"] == "done" for s in goal(b, g["title"])["steps"]))
+        # Commit is checked before it's done, so the goal pauses there
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["title"] == "Commit")["status"] == "review")
     steps = goal(b, g["title"])["steps"]
-    assert "Mock agent" in steps[0]["output"] and not goal(b, g["title"])["auto"]
+    assert "Mock agent" in steps[0]["output"] and goal(b, g["title"])["auto"]    # paused: Accept goes on to Deploy
     judge = next(s for s in steps if s["kind"] == "judge")
-    assert judge["verdict"]["score"] == 5 and judge["output"].startswith("Score 5/5")
+    assert judge["status"] == "done" and judge["verdict"]["score"] == 5 and judge["output"].startswith("Score 5/5")
+    assert next(s for s in steps if s["title"] == "Deploy")["status"] == "idle"
     asked = next(a for a in c.asked if "LLM-as-a-judge" in a["messages"][0]["content"])["messages"][1]["content"]
     assert "HL7 v2 Practise quiz" in asked and "### Research" in asked      # earlier results go to the judge
+
+
+def test_next_iteration_fixes_the_judges_issues_then_judges_again(c):
+    login(c)
+    c.score = 2
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "Chapter of story with AI endings")
+        judge = next(s for s in g["steps"] if s["kind"] == "judge")
+        c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/run")
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "review")
+        check = next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["verdict"]["checks"][0]
+        assert not check["ok"] and check["fix"]
+        url = f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/iterate"
+        assert c.post(url, json={"fixes": []}).status_code == 422
+        c.score = 5
+        b = c.post(url, json={"fixes": ["Add ORU questions", "Shorter intro"]}).json()
+        gg = goal(b, g["title"])
+        maker = next(s for s in gg["steps"] if s["title"] == "Review and improve")       # the last step before the judge
+        assert gg["iteration"] == 2 and gg["until"] == judge["id"] and "- Add ORU questions" in maker["feedback"]
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "done")
+        gg = goal(b, g["title"])
+        assert not gg["auto"] and gg["until"] is None
+        runs = c.get(f"/api/admin/swarm/runs?goal={g['id']}").json()
+        assert [r["iteration"] for r in runs["runs"]][:2] == [2, 2] and runs["runs"][-1]["score"] == 2
+        assert {m["kind"] for m in runs["models"]} == {"agent", "judge"}
+        judged = next(m for m in runs["models"] if m["kind"] == "judge")
+        assert judged["runs"] == 2 and judged["avg_score"] == 3.5 and judged["model"].startswith("anthropic/claude-sonnet")
+        full = c.get(f"/api/admin/swarm/runs/{runs['runs'][0]['id']}").json()
+        assert full["output"].startswith("Score 5/5")
+
+
+def test_old_boards_get_commit_and_deploy(tmp_path):
+    c = make(tmp_path, [plugin])
+    login(c)
+    b = c.get("/api/admin/swarm").json()
+    db = c.app.state.db
+    board = db.get_setting("swarm.board")
+    hl7 = board["goals"][0]
+    hl7["steps"] = [s for s in hl7["steps"] if s["title"] not in ("Commit", "Deploy")]
+    board.pop("version")
+    db.set_setting("swarm.board", board)
+    c2 = make(tmp_path, [plugin])
+    login(c2)
+    titles = [s["title"] for s in c2.get("/api/admin/swarm").json()["goals"][0]["steps"]]
+    assert titles[titles.index("Preview and LLM as a judge") + 1:][:2] == ["Commit", "Deploy"]
 
 
 def test_low_score_and_review_wait_for_you(c):
