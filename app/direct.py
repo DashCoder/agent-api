@@ -210,6 +210,8 @@ class DirectAgent:
         if c["provider"] == "openrouter":
             body["user"] = f"inagentic:{AGENT}"
         body["stream_options"] = {"include_usage": True}          # token counts in the last chunk
+        if c["provider"] == "openrouter":
+            body["usage"] = {"include": True}                     # and OpenRouter's real cost
         calls: dict[int, dict[str, Any]] = {}
         async with httpx.AsyncClient(timeout=self.s.llm_timeout_s, transport=self.transport) as cl:
             async with cl.stream("POST", f"{base}/chat/completions", json=body, headers=headers) as r:
@@ -223,7 +225,8 @@ class DirectAgent:
                         raise llm.LlmError(str(chunk["error"].get("message") or chunk["error"]))
                     if chunk.get("usage"):
                         u = chunk["usage"]
-                        out["usage"] = {"tokens_in": u.get("prompt_tokens"), "tokens_out": u.get("completion_tokens")}
+                        out["usage"] = {"tokens_in": u.get("prompt_tokens"), "tokens_out": u.get("completion_tokens"),
+                                        "cost": u.get("cost")}
                     delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
                     piece = out["think"].feed(delta.get("content") or "")
                     if piece:
@@ -256,6 +259,7 @@ class DirectAgent:
             started, err = time.monotonic(), None
             # for watchers like the Swarm board's log (the web chat ignores these)
             yield {"type": "round", "n": rnd + 1, "model": llm.label(c), "local": native,
+                   "provider": c["provider"], "modelId": c["model"],
                    "promptChars": sum(len(str(m.get("content") or "")) for m in messages), "tools": len(offer)}
             try:
                 gen = (self._round_ollama(c, base, messages, offer, out) if native
@@ -272,7 +276,8 @@ class DirectAgent:
             llm.record(self.app, AGENT, c["provider"], c["model"], ms,
                        task="chat", error=err, **{k: v for k, v in out["usage"].items() if v is not None})
             yield {"type": "usage", "n": rnd + 1, "ms": ms, "tokensIn": out["usage"].get("tokens_in"),
-                   "tokensOut": out["usage"].get("tokens_out"), "calls": [v["name"] for v in out["calls"]]}
+                   "tokensOut": out["usage"].get("tokens_out"), "cost": out["usage"].get("cost"),
+                   "calls": [v["name"] for v in out["calls"]]}
             if err:
                 yield {"type": "error", "message": f"The model didn't answer ({llm.label(c)}): {err}"}
                 return

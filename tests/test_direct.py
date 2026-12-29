@@ -235,9 +235,51 @@ def test_swarm_log_shows_rounds_tokens_and_tools(tmp_path):
     log = "\n".join(x["text"] for x in st["log"])
     for want in ("Started: agent using qwen3.6:35b-a3b", "Sent the task:", "Round 1: the model reads",
                  "several minutes", "Round 1 done", "900 tokens in, 12 out", "it asked to use neil_next_deadline",
-                 "Tool neil_next_deadline answered", "First words after", "Ended: done"):
+                 "Tool neil_next_deadline answered", "First words after", "Ended: done", "free (local model)"):
         assert want in log, (want, log)
     a = st["activity"]
     assert a["tokensIn"] == 1800 and a["tokensOut"] == 24 and a["chars"] == len(st["output"]) and a["rounds"] == 2
+    assert a["free"] and a["cost"] == 0 and not a["costEstimated"]
     _, events = chat(c, "Hello")                                     # the chat gets no round/usage/tool events
     assert {e["type"] for e in events} <= {"start", "delta", "progress", "done"}
+
+
+def test_swarm_cost_from_openrouter_and_estimates(tmp_path):
+    """OpenRouter's own cost is used as is; without it, tokens × the model's price, marked as an estimate."""
+    import time as _t
+    from app import llm
+    assert llm.price("ollama", "qwen3:8b") == (0.0, 0.0) and llm.price("openrouter", "x/unknown") is None
+    assert llm.estimate("openrouter", "anthropic/claude-haiku-5.5", 1_000_000, 1_000_000) == 0.6
+
+    def run(tmp, usage):
+        def fake(req):
+            if req.url.path == "/api/tags":
+                return httpx.Response(200, json={"models": []})
+            body = "data: " + json.dumps({"choices": [{"delta": {"content": "<h1>Quiz</h1>"}}]}) + "\n\n"
+            body += "data: " + json.dumps({"choices": [], "usage": usage}) + "\n\ndata: [DONE]\n\n"
+            return httpx.Response(200, text=body)
+        c = make(tmp, fake, openrouter_api_key="sk-or-test")
+        c.app.state.db.set_setting("models.chat", {"provider": "openrouter", "model": "anthropic/claude-haiku-5.5"})
+        login(c)
+        with c:
+            g = c.get("/api/admin/swarm").json()["goals"][1]
+            st = g["steps"][0]
+            c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}/run")
+            for _ in range(100):
+                b = c.get("/api/admin/swarm").json()
+                st = b["goals"][1]["steps"][0]
+                if st["status"] not in ("queued", "running"):
+                    break
+                _t.sleep(0.03)
+        return c, b, st
+
+    c, b, st = run(tmp_path / "a", {"prompt_tokens": 2000, "completion_tokens": 400, "cost": 0.0123})
+    assert st["activity"]["cost"] == 0.0123 and not st["activity"]["costEstimated"], st["activity"]
+    assert "US$0.0123" in st["log"][-1]["text"]
+    assert b["goals"][1]["spent"] == {"cost": 0.0123, "estimated": False} and b["counts"]["cost"] == 0.0123
+    r = c.get("/api/admin/swarm/runs").json()
+    assert r["runs"][0]["cost"] == 0.0123 and r["runs"][0]["tokens_in"] == 2000 and r["totalCost"] == 0.0123
+
+    _, _, st = run(tmp_path / "b", {"prompt_tokens": 2000, "completion_tokens": 400})
+    assert st["activity"]["costEstimated"] and st["activity"]["cost"] == round((2000 * 0.10 + 400 * 0.50) / 1e6, 6)
+    assert "≈ US$" in st["log"][-1]["text"]

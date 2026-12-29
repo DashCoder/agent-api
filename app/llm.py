@@ -116,9 +116,31 @@ def model_fn(app: FastAPI, agent: str, task: str = ""):
 
 
 # ------------------------------------------------------------------ calling a model
+# US$ per million tokens (in, out), for cost estimates when the provider doesn't report the cost itself.
+# OpenRouter reports the real cost; local models are free. Add models here as you use them.
+PRICES: dict[str, tuple[float, float]] = {
+    "claude-sonnet-5.5": (2.0, 10.0), "claude-haiku-5.5": (0.10, 0.50),
+    "claude-sonnet-4-5": (3.0, 15.0), "claude-haiku-4-5": (1.0, 5.0),
+}
+
+
+def price(provider: str, model: str) -> tuple[float, float] | None:
+    """(in, out) US$ per million tokens: (0, 0) for a local model, None when unknown."""
+    if provider == "ollama":
+        return (0.0, 0.0)
+    m = model.lower()
+    return next((p for k, p in PRICES.items() if k in m), None)
+
+
+def estimate(provider: str, model: str, tokens_in: int, tokens_out: int) -> float | None:
+    p = price(provider, model)
+    return None if p is None else (tokens_in * p[0] + tokens_out * p[1]) / 1_000_000
+
+
 async def complete(app: FastAPI, agent: str, system: str, user: str, max_tokens: int = 2000, *,
-                   json_mode: bool = False, task: str = "") -> str:
-    """The agent's chosen model answers. Logged either way."""
+                   json_mode: bool = False, task: str = "", usage_out: dict[str, Any] | None = None) -> str:
+    """The agent's chosen model answers. Logged either way. usage_out, if given, gets the provider, model,
+    tokens and cost of the call."""
     c = choice(app, agent)
     s = app.state.settings
     transport = getattr(app.state, "llm_transport", None)
@@ -134,6 +156,8 @@ async def complete(app: FastAPI, agent: str, system: str, user: str, max_tokens:
                error=f"{e.__class__.__name__}: {e}", blocked=getattr(e, "blocked", None))
         raise LlmError(f"{label(c)}: {e}") from e
     record(app, agent, c["provider"], c["model"], round((time.monotonic() - started) * 1000), task=task, **usage)
+    if usage_out is not None:
+        usage_out.update(usage, provider=c["provider"], model=c["model"])
     return text
 
 

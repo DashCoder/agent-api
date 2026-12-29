@@ -97,6 +97,7 @@ RUNS_TABLE = """CREATE TABLE IF NOT EXISTS swarm_runs (
     run INTEGER NOT NULL, status TEXT NOT NULL, seconds REAL NOT NULL, output_chars INTEGER NOT NULL,
     score INTEGER, feedback TEXT NOT NULL, error TEXT, output TEXT NOT NULL
 )"""
+RUN_COLUMNS = (("tokens_in", "INTEGER"), ("tokens_out", "INTEGER"), ("cost", "REAL"), ("cost_estimated", "INTEGER"))
 JUDGE_SYSTEM = """You are a strict reviewer (LLM-as-a-judge). Compare the work done so far with the main goal it was
 made for. Be fair but critical: work that looks good but misses what the goal asks, or gets facts wrong, fails.
 Answer with JSON only: {"score": 1-5, "pass": true|false, "summary": "two or three sentences",
@@ -117,6 +118,10 @@ def register(app: FastAPI) -> None:
                  default=default)
     app.state.db.execute(RUNS_TABLE)
     app.state.db.execute("CREATE INDEX IF NOT EXISTS ix_swarm_runs_ts ON swarm_runs(ts)")
+    have = {r["name"] for r in app.state.db.all("PRAGMA table_info(swarm_runs)")}
+    for name, decl in RUN_COLUMNS:                 # added after the first release
+        if name not in have:
+            app.state.db.execute(f"ALTER TABLE swarm_runs ADD COLUMN {name} {decl}")
 
 
 # -- the board --------------------------------------------------------------------------------------------------
@@ -196,6 +201,14 @@ def view(app: FastAPI) -> dict[str, Any]:
     count = {k: sum(st["status"] in v for st in steps)
              for k, v in (("running", ("running",)), ("queued", ("queued",)), ("waiting", WAITING),
                           ("done", ("done",)), ("failed", ("failed",)))}
+    spent = {r["goal_id"]: (r["cost"], bool(r["est"])) for r in app.state.db.all(
+        "SELECT goal_id, SUM(cost) AS cost, MAX(cost_estimated) AS est FROM swarm_runs GROUP BY goal_id")}
+    for g in goals:          # what the goal's runs have cost so far, plus any step running now
+        done, est = spent.get(g["id"], (None, False))
+        live = [st["activity"] for st in g["steps"] if st["status"] in BUSY and (st.get("activity") or {}).get("cost") is not None]
+        g["spent"] = {"cost": round((done or 0) + sum(a["cost"] for a in live), 5) if done is not None or live else None,
+                      "estimated": est or any(a.get("costEstimated") for a in live)}
+    count["cost"] = round(sum(g["spent"]["cost"] or 0 for g in goals if not g["archived"]), 5)
     return {"goals": [g for g in goals if not g["archived"]], "archived": [g for g in goals if g["archived"]],
             "agents": agents(app), "templates": TEMPLATES, "counts": count,
             "maxParallel": app.state.settings.swarm_max_parallel}
@@ -211,16 +224,21 @@ async def runs(request: Request, goal: str = "", limit: int = 100):
     db = request.app.state.db
     where, args = ("WHERE goal_id = ?", (goal,)) if goal else ("", ())
     rows = db.all(f"SELECT id, ts, goal_id, goal, step, kind, agent, model, iteration, run, status, seconds, "
-                  f"output_chars, score, feedback, error FROM swarm_runs {where} ORDER BY ts DESC LIMIT ?",
+                  f"output_chars, score, feedback, error, tokens_in, tokens_out, cost, cost_estimated "
+                  f"FROM swarm_runs {where} ORDER BY ts DESC LIMIT ?",
                   (*args, max(1, min(limit, 500))))
     models = db.all(f"SELECT model, kind, COUNT(*) AS runs, SUM(status IN ('done','review')) AS finished, "
                     f"SUM(status = 'failed') AS failed, AVG(seconds) AS avg_seconds, AVG(score) AS avg_score, "
-                    f"AVG(output_chars) AS avg_chars FROM swarm_runs {where} GROUP BY model, kind ORDER BY runs DESC", args)
+                    f"AVG(output_chars) AS avg_chars, SUM(cost) AS total_cost, SUM(tokens_in) AS tokens_in, "
+                    f"SUM(tokens_out) AS tokens_out, MAX(cost_estimated) AS cost_estimated "
+                    f"FROM swarm_runs {where} GROUP BY model, kind ORDER BY runs DESC", args)
     for m in models:
         m["avg_seconds"] = round(m["avg_seconds"] or 0, 1)
         m["avg_score"] = round(m["avg_score"], 2) if m["avg_score"] is not None else None
         m["avg_chars"] = round(m["avg_chars"] or 0)
-    return {"runs": rows, "models": models}
+        m["total_cost"] = round(m["total_cost"], 5) if m["total_cost"] is not None else None
+    total = db.one(f"SELECT SUM(cost) AS cost, MAX(cost_estimated) AS est FROM swarm_runs {where}", args) or {}
+    return {"runs": rows, "models": models, "totalCost": total.get("cost"), "totalEstimated": bool(total.get("est"))}
 
 
 @router.get("/runs/{rid}")
@@ -589,6 +607,28 @@ def _mins(sec: float) -> str:
     return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
 
 
+def _cost_text(a: dict) -> str:
+    if a.get("free"):
+        return ", free (local model)"
+    if a.get("cost") is None:
+        return ", cost unknown (no price for this model)"
+    return f", {'≈ ' if a.get('costEstimated') else ''}US${a['cost']:.4f}"
+
+
+def _recost(st: dict) -> None:
+    """The step's cost so far: what finished rounds cost (OpenRouter's real cost, or tokens × price), plus an
+    estimate for the round in progress (its task and what it has written, at about 4 characters a token)."""
+    a = st.get("activity") or {}
+    p = a.get("price")
+    live = 0.0
+    if p is not None and a.get("roundOpen"):
+        live = ((a.get("roundPromptChars", 0) // 4) * p[0] +
+                ((a.get("chars", 0) - a.get("roundStartChars", 0)) // 4) * p[1]) / 1_000_000
+    a["cost"] = None if (p is None and not a.get("costKnown")) else round((a.get("costDone") or 0.0) + live, 6)
+    a["free"] = p is not None and list(p) == [0.0, 0.0]
+    a["costEstimated"] = not a["free"] and bool(a.get("estimated") or live)
+
+
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
               startedAt=time.time(), finishedAt=None, log=[], activity=None)
@@ -665,15 +705,34 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
                 reply.append(ev["text"])
                 st["output"] = security.redact("".join(reply), secrets)[-OUTPUT_MAX:]
                 _activity(st, chars=len(st["output"]), phase="writing")
+                _recost(st)
             elif ev["type"] == "round":
-                a = _activity(st, rounds=ev["n"], model=ev.get("model") or st["activity"].get("model"), phase="reading")
+                a = _activity(st, rounds=ev["n"], model=ev.get("model") or st["activity"].get("model"), phase="reading",
+                              roundOpen=True, roundPromptChars=ev.get("promptChars", 0), roundStartChars=len(st["output"]))
+                if ev.get("provider"):
+                    a.update(provider=ev["provider"], modelId=ev.get("modelId", ""),
+                             price=llm.price(ev["provider"], ev.get("modelId", "")))
+                _recost(st)
                 note(st, f"Round {ev['n']}: the model reads {ev['promptChars']:,} characters (≈{ev['promptChars'] // 4:,} "
                          f"tokens) and {ev.get('tools', 0)} tool descriptions" +
                          (" — on a local model this can take several minutes before it writes" if ev.get("local") else ""))
             elif ev["type"] == "usage":
                 a = st["activity"]
-                _activity(st, tokensIn=(a.get("tokensIn") or 0) + (ev.get("tokensIn") or 0),
-                          tokensOut=(a.get("tokensOut") or 0) + (ev.get("tokensOut") or 0))
+                reported = ev.get("tokensIn") is not None
+                tin = ev["tokensIn"] if reported else a.get("roundPromptChars", 0) // 4
+                tout = ev.get("tokensOut") if ev.get("tokensOut") is not None else \
+                    (len(st["output"]) - a.get("roundStartChars", 0)) // 4
+                cost, p = ev.get("cost"), a.get("price")
+                if cost is None and p is not None:
+                    cost = (tin * p[0] + tout * p[1]) / 1_000_000
+                    if list(p) != [0.0, 0.0]:
+                        a["estimated"] = True          # tokens × list price, not the provider's bill
+                if cost is not None:
+                    a["costDone"] = (a.get("costDone") or 0.0) + float(cost)
+                    a["costKnown"] = True
+                _activity(st, tokensIn=(a.get("tokensIn") or 0) + tin, tokensOut=(a.get("tokensOut") or 0) + (tout or 0),
+                          roundOpen=False, tokensEstimated=a.get("tokensEstimated") or not reported)
+                _recost(st)
                 calls = ev.get("calls") or []
                 note(st, f"Round {ev['n']} done in {_mins(ev['ms'] / 1000)}: "
                          + (f"{ev['tokensIn']:,} tokens in, {ev['tokensOut']:,} out" if ev.get("tokensIn") is not None
@@ -703,8 +762,18 @@ async def _judge(app: FastAPI, g: dict, st: dict) -> None:
     work = brief(g, st).split("## Your task now")[0]
     user = f"{work}\n\n## What to check\n{st['prompt'] or 'Does the work do what the main goal asks?'}"
     note(st, f"Asked the judge: {len(user):,} characters (≈{len(user) // 4:,} tokens)")
-    raw = await llm.complete(app, JUDGE, JUDGE_SYSTEM, user, 1500, json_mode=True, task=f"swarm judge {g['title']}")
-    _activity(st, chars=len(raw))
+    u: dict[str, Any] = {}
+    raw = await llm.complete(app, JUDGE, JUDGE_SYSTEM, user, 1500, json_mode=True, task=f"swarm judge {g['title']}",
+                             usage_out=u)
+    tin = u.get("tokens_in") or (len(JUDGE_SYSTEM) + len(user)) // 4
+    tout = u.get("tokens_out") or len(raw) // 4
+    cost, p = u.get("cost"), llm.price(u.get("provider", ""), u.get("model", ""))
+    estimated = cost is None and p is not None and list(p) != [0.0, 0.0]
+    if cost is None and p is not None:
+        cost = (tin * p[0] + tout * p[1]) / 1_000_000
+    _activity(st, chars=len(raw), tokensIn=tin, tokensOut=tout, rounds=1, price=p, costDone=cost or 0.0,
+              costKnown=cost is not None, estimated=estimated, tokensEstimated=not u.get("tokens_in"))
+    _recost(st)
     try:
         data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
     except ValueError:
@@ -742,12 +811,16 @@ def _log(app: FastAPI, g: dict, st: dict) -> None:
     agent = next((a["name"] for a in agents(app) if a["id"] == st["agent"]), st["agent"] or "Assistant")
     v = st.get("verdict") or {}
     try:
+        a = st.get("activity") or {}
         app.state.db.execute(
-            "INSERT INTO swarm_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO swarm_runs (id, ts, goal_id, goal, step_id, step, kind, agent, model, iteration, run, status, "
+            "seconds, output_chars, score, feedback, error, output, tokens_in, tokens_out, cost, cost_estimated) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_id()[:12], st["startedAt"], g["id"], g["title"], st["id"], st["title"], st["kind"],
              "LLM judge" if st["kind"] == "judge" else agent, model_of(app, st), g.get("iteration", 1),
              st.get("runs", 1), st["status"], round((st.get("finishedAt") or time.time()) - st["startedAt"], 1),
-             len(st["output"]), v.get("score"), st.get("feedback", ""), st.get("error"), st["output"][:20_000]))
+             len(st["output"]), v.get("score"), st.get("feedback", ""), st.get("error"), st["output"][:20_000],
+             a.get("tokensIn") or None, a.get("tokensOut") or None, a.get("cost"), int(bool(a.get("costEstimated")))))
     except Exception:  # noqa: BLE001 — the log must never break a run
         pass
 
@@ -788,7 +861,7 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
         a = st.get("activity") or {}
         note(st, f"Ended: {LABEL_END.get(st['status'], st['status'])} after {_mins(st['finishedAt'] - (st['startedAt'] or st['finishedAt']))}"
                  f", {len(st['output']):,} characters" + (f", {a['tokensIn']:,} tokens in / {a['tokensOut']:,} out"
-                                                          if a.get("tokensIn") else ""))
+                                                          if a.get("tokensIn") else "") + _cost_text(a))
         if st["status"] in ("failed", "stopped"):
             g["auto"], g["until"] = False, None
         _save(app)
