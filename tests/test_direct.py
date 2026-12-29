@@ -208,3 +208,36 @@ def test_no_openrouter_choice_without_a_key_or_for_visitors(tmp_path):
     sid = c2.post("/api/chat/sessions", json={}).json()["id"]
     c2.post(f"/api/chat/sessions/{sid}/stream", json={"text": "hi", "model": "openrouter"})
     assert seen == ["ollama"]                         # an anonymous visitor can't run up cloud costs
+
+
+def test_swarm_log_shows_rounds_tokens_and_tools(tmp_path):
+    """The Swarm board's Log: what the model reads, when it starts writing, tokens per round, tools used.
+    The web chat never sees these watcher events."""
+    import time as _t
+    fake = FakeOllama(
+        chunks({"content": "", "tool_calls": [{"function": {"name": "neil_next_deadline", "arguments": {}}}]}),
+        chunks({"content": "<!doctype html>"}, {"content": "<h1>Quiz</h1>"}),
+        chunks({"content": "Hi"}))
+    c = make(tmp_path, fake)
+    login(c)
+    with c:
+        g = c.get("/api/admin/swarm").json()["goals"][0]
+        st = g["steps"][0]
+        c.put(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}", json={"title": "Build UI", "agent": "neil"})
+        c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}/run")
+        for _ in range(100):
+            b = c.get("/api/admin/swarm").json()
+            st = b["goals"][0]["steps"][0]
+            if st["status"] not in ("queued", "running"):
+                break
+            _t.sleep(0.03)
+    assert st["status"] == "done", st
+    log = "\n".join(x["text"] for x in st["log"])
+    for want in ("Started: agent using qwen3.6:35b-a3b", "Sent the task:", "Round 1: the model reads",
+                 "several minutes", "Round 1 done", "900 tokens in, 12 out", "it asked to use neil_next_deadline",
+                 "Tool neil_next_deadline answered", "First words after", "Ended: done"):
+        assert want in log, (want, log)
+    a = st["activity"]
+    assert a["tokensIn"] == 1800 and a["tokensOut"] == 24 and a["chars"] == len(st["output"]) and a["rounds"] == 2
+    _, events = chat(c, "Hello")                                     # the chat gets no round/usage/tool events
+    assert {e["type"] for e in events} <= {"start", "delta", "progress", "done"}

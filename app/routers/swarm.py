@@ -36,6 +36,8 @@ router = APIRouter(prefix="/api/admin/swarm", dependencies=[Depends(require_admi
 KEY = "swarm.board"
 HELPER = "swarm-helper"
 BUSY = ("queued", "running")
+LABEL_END = {"done": "done", "review": "finished, waiting for your check", "approval": "waiting for your OK",
+             "failed": "failed", "stopped": "stopped"}
 WAITING = ("review", "approval")
 OUTPUT_MAX = 40_000      # characters of a step's result kept
 CONTEXT_MAX = 4_000      # characters of each earlier step's result given to the next steps
@@ -124,7 +126,7 @@ def _step(t: dict[str, Any] | str) -> dict[str, Any]:
     return {"id": new_id()[:10], "title": t["title"], "prompt": t.get("prompt", ""), "agent": t.get("agent", ""),
             "kind": t.get("kind", "agent"), "review": bool(t.get("review", False)), "status": "idle", "output": "",
             "progress": [], "error": None, "approval": None, "verdict": None, "feedback": "", "runs": 0,
-            "startedAt": None, "finishedAt": None}
+            "startedAt": None, "finishedAt": None, "log": [], "activity": None}
 
 
 def _goal(g: dict[str, Any], order: int, seed: bool = False) -> dict[str, Any]:
@@ -559,6 +561,7 @@ def _cancel(app: FastAPI, st: dict) -> None:
         task.cancel()
     if st["status"] in BUSY:
         st.update(status="stopped", error="You stopped it.", finishedAt=time.time())
+        note(st, "You stopped it.")
 
 
 def _semaphore(app: FastAPI) -> asyncio.Semaphore:
@@ -568,9 +571,31 @@ def _semaphore(app: FastAPI) -> asyncio.Semaphore:
     return sem
 
 
+def note(st: dict, text: str) -> None:
+    """A line in the step's live log (the Log button on its tile)."""
+    st.setdefault("log", []).append({"t": time.time(), "text": text[:300]})
+    del st["log"][:-150]
+
+
+def _activity(st: dict, **kw: Any) -> dict:
+    a = st.get("activity") or {}
+    a.update(kw, lastAt=time.time())
+    st["activity"] = a
+    return a
+
+
+def _mins(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
+
+
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
-              startedAt=time.time(), finishedAt=None)
+              startedAt=time.time(), finishedAt=None, log=[], activity=None)
+    busy = sum(x["status"] == "running" for y in board(app)["goals"] for x in y["steps"])
+    note(st, f"Queued (iteration {g.get('iteration', 1)}, run {st.get('runs', 0) + 1})" +
+         (f": waiting for a free slot, {busy} of {app.state.settings.swarm_max_parallel} running" if
+          busy >= app.state.settings.swarm_max_parallel else ""))
     st["runs"] = st.get("runs", 0) + 1
     _save(app)
     app.state.swarm_tasks[st["id"]] = asyncio.get_running_loop().create_task(_run(app, g, st, caller))
@@ -628,18 +653,46 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     turn = "swarm-" + new_id()[:8]
     app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
     reply: list[str] = []
+    prompt = brief(g, st)
+    note(st, f"Sent the task: {len(prompt):,} characters (about {len(prompt) // 4:,} tokens) with the goal and "
+             f"{sum(1 for x in g['steps'][:g['steps'].index(st)] if x['output'])} earlier results")
+    started = time.time()
     try:
-        async for ev in app.state.agent.stream(f"swarm-{st['id']}", brief(g, st), learn=False, context=context):
+        async for ev in app.state.agent.stream(f"swarm-{st['id']}", prompt, learn=False, context=context):
             if ev["type"] == "delta":
+                if not reply:
+                    note(st, f"First words after {_mins(time.time() - started)}: it has read the task and is writing")
                 reply.append(ev["text"])
                 st["output"] = security.redact("".join(reply), secrets)[-OUTPUT_MAX:]
+                _activity(st, chars=len(st["output"]), phase="writing")
+            elif ev["type"] == "round":
+                a = _activity(st, rounds=ev["n"], model=ev.get("model") or st["activity"].get("model"), phase="reading")
+                note(st, f"Round {ev['n']}: the model reads {ev['promptChars']:,} characters (≈{ev['promptChars'] // 4:,} "
+                         f"tokens) and {ev.get('tools', 0)} tool descriptions" +
+                         (" — on a local model this can take several minutes before it writes" if ev.get("local") else ""))
+            elif ev["type"] == "usage":
+                a = st["activity"]
+                _activity(st, tokensIn=(a.get("tokensIn") or 0) + (ev.get("tokensIn") or 0),
+                          tokensOut=(a.get("tokensOut") or 0) + (ev.get("tokensOut") or 0))
+                calls = ev.get("calls") or []
+                note(st, f"Round {ev['n']} done in {_mins(ev['ms'] / 1000)}: "
+                         + (f"{ev['tokensIn']:,} tokens in, {ev['tokensOut']:,} out" if ev.get("tokensIn") is not None
+                            else "token counts not reported")
+                         + (f"; it asked to use {', '.join(calls)}" if calls else ""))
+            elif ev["type"] == "tool":
+                _activity(st, phase="tool")
+                note(st, f"Tool {ev['name']} answered in {_mins(ev['ms'] / 1000)} ({ev['chars']:,} characters)")
             elif ev["type"] == "progress":
+                _activity(st)
                 if not st["progress"] or st["progress"][-1] != ev["label"]:
                     st["progress"] = (st["progress"] + [ev["label"]])[-20:]
+                    note(st, ev["label"])
             elif ev["type"] == "error":
                 st["error"] = security.redact(ev.get("message") or "The agent failed.", secrets)
+                note(st, f"Error: {st['error']}")
             elif ev["type"] == "approval":
                 st["approval"] = {"runId": ev.get("runId", ""), "prompt": security.redact(ev.get("prompt", ""), secrets)}
+                note(st, f"Asked for your OK: {st['approval']['prompt']}")
     finally:
         app.state.active_turns.pop(turn, None)
     st["output"] = security.redact("".join(reply).strip(), secrets)[-OUTPUT_MAX:]
@@ -649,7 +702,9 @@ async def _judge(app: FastAPI, g: dict, st: dict) -> None:
     from .evals import JUDGE
     work = brief(g, st).split("## Your task now")[0]
     user = f"{work}\n\n## What to check\n{st['prompt'] or 'Does the work do what the main goal asks?'}"
+    note(st, f"Asked the judge: {len(user):,} characters (≈{len(user) // 4:,} tokens)")
     raw = await llm.complete(app, JUDGE, JUDGE_SYSTEM, user, 1500, json_mode=True, task=f"swarm judge {g['title']}")
+    _activity(st, chars=len(raw))
     try:
         data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
     except ValueError:
@@ -703,6 +758,8 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
             if st["status"] != "queued":       # stopped while it waited
                 return
             st.update(status="running", startedAt=time.time())
+            _activity(st, model=model_of(app, st), chars=0, tokensIn=0, tokensOut=0, rounds=0)
+            note(st, f"Started: {'the LLM judge' if st['kind'] == 'judge' else 'agent'} using {st['activity']['model']}")
             _save(app)
             timeout = app.state.settings.swarm_step_timeout_s
             if st["kind"] == "judge":
@@ -728,6 +785,10 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     finally:
         st["finishedAt"] = time.time()
         app.state.swarm_tasks.pop(st["id"], None)
+        a = st.get("activity") or {}
+        note(st, f"Ended: {LABEL_END.get(st['status'], st['status'])} after {_mins(st['finishedAt'] - (st['startedAt'] or st['finishedAt']))}"
+                 f", {len(st['output']):,} characters" + (f", {a['tokensIn']:,} tokens in / {a['tokensOut']:,} out"
+                                                          if a.get("tokensIn") else ""))
         if st["status"] in ("failed", "stopped"):
             g["auto"], g["until"] = False, None
         _save(app)

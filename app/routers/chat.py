@@ -172,6 +172,8 @@ async def stream_reply(session_id: str, body: SendBody, request: Request, db: DB
             turns[turn] = caller
         try:
             async for ev in agent.stream(session_id, text, learn=body.learn and trusted, context=context):
+                if ev["type"] in ("round", "usage", "tool"):     # for the Swarm log, not the chat
+                    continue
                 if ev["type"] == "delta":
                     piece = red.feed(ev["text"])
                     reply.append(piece)

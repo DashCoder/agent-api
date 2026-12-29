@@ -209,6 +209,7 @@ class DirectAgent:
             body["tools"] = tools
         if c["provider"] == "openrouter":
             body["user"] = f"inagentic:{AGENT}"
+        body["stream_options"] = {"include_usage": True}          # token counts in the last chunk
         calls: dict[int, dict[str, Any]] = {}
         async with httpx.AsyncClient(timeout=self.s.llm_timeout_s, transport=self.transport) as cl:
             async with cl.stream("POST", f"{base}/chat/completions", json=body, headers=headers) as r:
@@ -220,6 +221,9 @@ class DirectAgent:
                     chunk = json.loads(data)
                     if chunk.get("error"):
                         raise llm.LlmError(str(chunk["error"].get("message") or chunk["error"]))
+                    if chunk.get("usage"):
+                        u = chunk["usage"]
+                        out["usage"] = {"tokens_in": u.get("prompt_tokens"), "tokens_out": u.get("completion_tokens")}
                     delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
                     piece = out["think"].feed(delta.get("content") or "")
                     if piece:
@@ -250,6 +254,9 @@ class DirectAgent:
             offer = tools if rnd < self.s.direct_tool_rounds else []      # the last round must answer in words
             out: dict[str, Any] = {"said": [], "calls": [], "usage": {}, "think": ThinkFilter()}
             started, err = time.monotonic(), None
+            # for watchers like the Swarm board's log (the web chat ignores these)
+            yield {"type": "round", "n": rnd + 1, "model": llm.label(c), "local": native,
+                   "promptChars": sum(len(str(m.get("content") or "")) for m in messages), "tools": len(offer)}
             try:
                 gen = (self._round_ollama(c, base, messages, offer, out) if native
                        else self._round_openai(c, base, headers, messages, offer, out))
@@ -261,8 +268,11 @@ class DirectAgent:
                     yield {"type": "delta", "text": tail}
             except (httpx.HTTPError, llm.LlmError, ValueError) as e:
                 err = f"{e.__class__.__name__}: {e}"
-            llm.record(self.app, AGENT, c["provider"], c["model"], round((time.monotonic() - started) * 1000),
+            ms = round((time.monotonic() - started) * 1000)
+            llm.record(self.app, AGENT, c["provider"], c["model"], ms,
                        task="chat", error=err, **{k: v for k, v in out["usage"].items() if v is not None})
+            yield {"type": "usage", "n": rnd + 1, "ms": ms, "tokensIn": out["usage"].get("tokens_in"),
+                   "tokensOut": out["usage"].get("tokens_out"), "calls": [v["name"] for v in out["calls"]]}
             if err:
                 yield {"type": "error", "message": f"The model didn't answer ({llm.label(c)}): {err}"}
                 return
@@ -278,6 +288,7 @@ class DirectAgent:
                      "function": {"name": v["name"], "arguments": v["args"] or "{}"}} for i, v in enumerate(calls)]})
             for i, v in enumerate(calls):
                 yield {"type": "progress", "label": self._label(v["name"])}
+                t0 = time.monotonic()
                 try:
                     args = json.loads(v["args"] or "{}")
                     if not isinstance(args, dict):
@@ -286,6 +297,7 @@ class DirectAgent:
                     result = res["content"][0]["text"]
                 except ValueError as e:
                     result = json.dumps({"error": f"Bad arguments for {v['name']}: {e}"})
+                yield {"type": "tool", "name": v["name"], "ms": round((time.monotonic() - t0) * 1000), "chars": len(result)}
                 if native:
                     messages.append({"role": "tool", "tool_name": v["name"], "content": result[:20000]})
                 else:
