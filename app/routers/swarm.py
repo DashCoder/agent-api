@@ -1,0 +1,614 @@
+"""Swarm: many agents working in parallel, on a board like Jira's.
+
+Each row of the board is a goal ("HL7 v2 practice quiz"). Its first tile is the Main goal (title, description, prompt
+and linked resources); the tiles to the right are steps ("Research", "Build UI", "Preview and LLM as a judge"…),
+each done by one agent. A step's agent gets the goal, the results of the steps before it and the step's own task.
+
+Steps run in the background, so one person can have many agents working at once (SWARM_MAX_PARALLEL, default 8;
+more wait in a queue). A step ends as:
+  done      finished
+  review    finished, but waits for you: "Check it before it's done" is on, or the judge scored it below 4
+  approval  the agent wants to do something that needs your OK (e.g. run a command); approve or decline
+  failed    an error, or it ran out of time
+  stopped   you stopped it, or the server restarted while it ran
+"Run goal" runs the steps in order and goes on by itself after each step that's done; it pauses at a step that
+waits for you, and goes on once you accept or approve it.
+
+The board is saved in settings["swarm.board"]. Runs ask the agents as the admin, like their own chat would (same
+model, instructions and tools), and every run is in Agent logs.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from .. import llm, security
+from ..auth import require_admin
+from ..db import new_id
+from ..deps import get_site
+
+router = APIRouter(prefix="/api/admin/swarm", dependencies=[Depends(require_admin)])
+KEY = "swarm.board"
+HELPER = "swarm-helper"
+BUSY = ("queued", "running")
+WAITING = ("review", "approval")
+OUTPUT_MAX = 40_000      # characters of a step's result kept
+CONTEXT_MAX = 4_000      # characters of each earlier step's result given to the next steps
+
+TEMPLATES: list[dict[str, Any]] = [
+    {"title": "Research", "kind": "agent", "prompt": (
+        "Research what this goal needs: who it's for, good existing examples, the facts it must get right, risks "
+        "and constraints. End with a short brief and the open questions.")},
+    {"title": "Build Database Schema", "kind": "agent", "prompt": (
+        "Design the database schema the goal needs: tables, fields, types, keys and a few example rows. Give it "
+        "as SQL, then explain each table in one line.")},
+    {"title": "Build UI", "kind": "agent", "prompt": (
+        "Build the user interface as one self-contained HTML page (inline CSS and JavaScript, no external files) "
+        "that works on a phone. Use the earlier steps' results. Give the whole page in one ```html block.")},
+    {"title": "Preview and LLM as a judge", "kind": "judge", "prompt": (
+        "Compare the latest result with the main goal: does it do everything the goal asks, correctly, for the "
+        "people it's for?")},
+    {"title": "Success metrics", "kind": "agent", "prompt": (
+        "Define 3 to 5 success metrics for this goal: what to measure, how, and the target. Say which ones the "
+        "current result already meets and what to do about the rest.")},
+    {"title": "Outline", "kind": "agent", "prompt": (
+        "Write an outline: the structure, the main points or scenes in order, and the tone. Keep it to one page.")},
+    {"title": "Write draft", "kind": "agent", "prompt": "Write the full first draft from the outline and the goal."},
+    {"title": "Review and improve", "kind": "agent", "prompt": (
+        "Review the latest result against the goal. List what's weak, then give the improved version in full.")},
+]
+SEEDS: list[dict[str, Any]] = [
+    {"title": "HL7 v2 Practise quiz",
+     "description": "A practice quiz that helps integration engineers learn HL7 v2 messages: segments, fields and "
+                    "the common message types (ADT, ORM, ORU).",
+     "prompt": "Create an interactive HL7 v2 practice quiz with 20 multiple-choice questions, from easy to hard. "
+               "Each question shows a short sample message where it helps, four answers, and after answering an "
+               "explanation of why. Show the score at the end and which topics to revise. Facts must match HL7 "
+               "v2.5.1.",
+     "resources": ["https://www.hl7.org/implement/standards/product_brief.cfm?product_id=144"],
+     "steps": ["Research", "Build Database Schema", "Build UI", "Preview and LLM as a judge", "Success metrics"]},
+    {"title": "Chapter of story with AI endings",
+     "description": "One chapter of a short story for adults, where the reader picks one of three endings written "
+                    "by AI.",
+     "prompt": "Write chapter one of a short story (about 1,500 words) about a nurse who finds a mistake in a "
+               "hospital's new AI system the night before it goes live. Then write three different endings "
+               "(about 300 words each): hopeful, bittersweet and a twist. Keep the same voice throughout.",
+     "resources": [],
+     "steps": ["Outline", "Write draft", "Review and improve", "Preview and LLM as a judge"]},
+]
+JUDGE_SYSTEM = """You are a strict reviewer (LLM-as-a-judge). Compare the work done so far with the main goal it was
+made for. Be fair but critical: work that looks good but misses what the goal asks, or gets facts wrong, fails.
+Answer with JSON only: {"score": 1-5, "pass": true|false, "summary": "two or three sentences",
+"checks": [{"criterion": "short name", "ok": true|false, "note": "why"}]}. pass is true only when the score is 4 or 5."""
+HELPER_SYSTEM = """You help someone write a clear, detailed prompt for a team of AI agents that will work on their goal
+step by step (research, build, review). Rewrite their goal as one prompt that says: what to make, who it's for, what
+must be in it, what good looks like (how to tell it's done), constraints (length, format, standards, tone), and what
+to avoid. Use the linked resources where given. Keep what they said; add sensible detail where it's missing, and
+mark guesses they should check with [check]. Answer with the prompt only, no preamble, under 250 words."""
+
+
+def register(app: FastAPI) -> None:
+    s = app.state.settings
+    default = ({"provider": "openrouter", "model": "anthropic/claude-haiku-5.5"} if s.openrouter_api_key
+               else {"provider": "ollama", "model": getattr(s, "direct_model", "") or "qwen3:8b"})
+    llm.register(app, HELPER, name="Swarm prompt helper", uses="Helps write a goal's prompt on the Swarm board",
+                 default=default)
+
+
+# -- the board --------------------------------------------------------------------------------------------------
+def _step(t: dict[str, Any] | str) -> dict[str, Any]:
+    t = next((x for x in TEMPLATES if x["title"] == t), {"title": t, "prompt": "", "kind": "agent"}) \
+        if isinstance(t, str) else t
+    return {"id": new_id()[:10], "title": t["title"], "prompt": t.get("prompt", ""), "agent": t.get("agent", ""),
+            "kind": t.get("kind", "agent"), "review": bool(t.get("review", False)), "status": "idle", "output": "",
+            "progress": [], "error": None, "approval": None, "verdict": None, "feedback": "", "runs": 0,
+            "startedAt": None, "finishedAt": None}
+
+
+def _goal(g: dict[str, Any], order: int, seed: bool = False) -> dict[str, Any]:
+    return {"id": new_id()[:10], "title": g["title"], "description": g.get("description", ""),
+            "prompt": g.get("prompt", ""), "resources": list(g.get("resources") or []), "archived": False,
+            "order": order, "seed": seed, "auto": False, "createdAt": time.time(),
+            "steps": [_step(t) for t in g.get("steps") or []]}
+
+
+def board(app: FastAPI) -> dict[str, Any]:
+    b = getattr(app.state, "swarm", None)
+    if b is not None:
+        return b
+    b = app.state.db.get_setting(KEY) or {"goals": []}
+    if not b.get("seeded"):
+        b["goals"] = [_goal(g, i, seed=True) for i, g in enumerate(SEEDS)] + b.get("goals", [])
+        b["seeded"] = True
+    for g in b["goals"]:                     # nothing runs after a restart
+        g["auto"] = False
+        for st in g["steps"]:
+            if st["status"] in BUSY:
+                st.update(status="stopped", error="Stopped: the server restarted while it ran.")
+    app.state.swarm = b
+    app.state.swarm_tasks = {}
+    _save(app)
+    return b
+
+
+def _save(app: FastAPI) -> None:
+    app.state.db.set_setting(KEY, app.state.swarm)
+
+
+def _find(app: FastAPI, gid: str, sid: str | None = None) -> tuple[dict, dict | None]:
+    g = next((x for x in board(app)["goals"] if x["id"] == gid), None)
+    if not g:
+        raise HTTPException(404, "No such goal")
+    if sid is None:
+        return g, None
+    st = next((x for x in g["steps"] if x["id"] == sid), None)
+    if not st:
+        raise HTTPException(404, "No such step")
+    return g, st
+
+
+def agents(app: FastAPI) -> list[dict[str, str]]:
+    site = get_site(app.state.db)
+    out = [{"id": "", "name": site.get("assistant", {}).get("name") or "Assistant",
+            "hint": "The main assistant: it can use every agent's tools."}]
+    for p in app.state.plugins.values():
+        info = p.public_info or {}
+        if info.get("agentName"):
+            out.append({"id": p.name, "name": info["agentName"], "hint": info.get("assistantHint", "")})
+    return out
+
+
+def view(app: FastAPI) -> dict[str, Any]:
+    b = board(app)
+    goals = sorted(b["goals"], key=lambda g: g["order"])
+    steps = [st for g in goals if not g["archived"] for st in g["steps"]]
+    count = {k: sum(st["status"] in v for st in steps)
+             for k, v in (("running", ("running",)), ("queued", ("queued",)), ("waiting", WAITING),
+                          ("done", ("done",)), ("failed", ("failed",)))}
+    return {"goals": [g for g in goals if not g["archived"]], "archived": [g for g in goals if g["archived"]],
+            "agents": agents(app), "templates": TEMPLATES, "counts": count,
+            "maxParallel": app.state.settings.swarm_max_parallel}
+
+
+def _who(request: Request) -> str:
+    return (request.session.get("user") or {}).get("username", "admin")
+
+
+# -- goals ------------------------------------------------------------------------------------------------------
+class GoalIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=4000)
+    prompt: str = Field(default="", max_length=12000)
+    resources: list[str] = Field(default_factory=list, max_length=30)
+    steps: list[str] = Field(default_factory=list, max_length=20)
+
+
+def _clean(body: GoalIn) -> dict[str, Any]:
+    return {"title": body.title.strip(), "description": body.description.strip(), "prompt": body.prompt.strip(),
+            "resources": [r.strip()[:500] for r in body.resources if r.strip()]}
+
+
+def _next_order(app: FastAPI) -> int:
+    return max((g["order"] for g in board(app)["goals"]), default=-1) + 1
+
+
+@router.get("")
+async def get_board(request: Request):
+    return view(request.app)
+
+
+@router.post("/goals")
+async def add_goal(body: GoalIn, request: Request):
+    app = request.app
+    steps = body.steps or ["Research", "Preview and LLM as a judge"]
+    board(app)["goals"].append(_goal({**_clean(body), "steps": steps}, _next_order(app)))
+    _save(app)
+    app.state.db.audit(_who(request), "swarm.goal_add", body.title)
+    return view(app)
+
+
+@router.put("/goals/{gid}")
+async def edit_goal(gid: str, body: GoalIn, request: Request):
+    g, _ = _find(request.app, gid)
+    g.update(_clean(body))
+    _save(request.app)
+    return view(request.app)
+
+
+@router.post("/goals/{gid}/archive")
+async def archive_goal(gid: str, request: Request):
+    g, _ = _find(request.app, gid)
+    _stop_goal(request.app, g)
+    g["archived"] = True
+    _save(request.app)
+    request.app.state.db.audit(_who(request), "swarm.goal_archive", g["title"])
+    return view(request.app)
+
+
+@router.post("/goals/{gid}/restore")
+async def restore_goal(gid: str, request: Request):
+    """Back from the archive, under the goals already on the board."""
+    g, _ = _find(request.app, gid)
+    g.update(archived=False, order=_next_order(request.app))
+    _save(request.app)
+    return view(request.app)
+
+
+@router.delete("/goals/{gid}")
+async def delete_goal(gid: str, request: Request):
+    app = request.app
+    g, _ = _find(app, gid)
+    if not g["archived"]:
+        raise HTTPException(400, "Archive the goal first, then delete it from the archive.")
+    board(app)["goals"].remove(g)
+    _save(app)
+    app.state.db.audit(_who(request), "swarm.goal_delete", g["title"])
+    return view(app)
+
+
+class HelpIn(BaseModel):
+    title: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=4000)
+    prompt: str = Field(default="", max_length=12000)
+    resources: list[str] = Field(default_factory=list, max_length=30)
+
+
+@router.post("/help")
+async def help_prompt(body: HelpIn, request: Request):
+    if not (body.title or body.description or body.prompt).strip():
+        raise HTTPException(400, "Write a title or a few words about the goal first.")
+    user = (f"Goal: {body.title}\nDescription: {body.description or '-'}\nTheir prompt so far: {body.prompt or '-'}\n"
+            f"Linked resources: {', '.join(body.resources) or 'none'}")
+    try:
+        text = await llm.complete(request.app, HELPER, HELPER_SYSTEM, user, 1200, task="swarm prompt")
+    except llm.LlmError as e:
+        raise HTTPException(502, f"The prompt helper couldn't answer: {e}") from None
+    return {"prompt": security.redact(text.strip(), security.known_secrets(request.app)),
+            "model": llm.label(llm.choice(request.app, HELPER))}
+
+
+# -- steps ------------------------------------------------------------------------------------------------------
+class StepIn(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    prompt: str = Field(default="", max_length=12000)
+    agent: str = Field(default="", max_length=40)
+    kind: Literal["agent", "judge"] = "agent"
+    review: bool = False
+
+
+def _check_agent(app: FastAPI, agent: str) -> None:
+    if agent and agent not in {a["id"] for a in agents(app)}:
+        raise HTTPException(400, f"There's no agent called {agent}.")
+
+
+@router.post("/goals/{gid}/steps")
+async def add_step(gid: str, body: StepIn, request: Request):
+    g, _ = _find(request.app, gid)
+    _check_agent(request.app, body.agent)
+    if len(g["steps"]) >= 20:
+        raise HTTPException(400, "A goal can have up to 20 steps.")
+    g["steps"].append(_step(body.model_dump()))
+    _save(request.app)
+    return view(request.app)
+
+
+@router.put("/goals/{gid}/steps/{sid}")
+async def edit_step(gid: str, sid: str, body: StepIn, request: Request):
+    g, st = _find(request.app, gid, sid)
+    if st["status"] in BUSY:
+        raise HTTPException(409, "Stop the step before changing it.")
+    _check_agent(request.app, body.agent)
+    st.update(title=body.title.strip(), prompt=body.prompt.strip(), agent=body.agent, kind=body.kind,
+              review=body.review)
+    _save(request.app)
+    return view(request.app)
+
+
+@router.delete("/goals/{gid}/steps/{sid}")
+async def remove_step(gid: str, sid: str, request: Request):
+    g, st = _find(request.app, gid, sid)
+    _cancel(request.app, st)
+    g["steps"].remove(st)
+    _save(request.app)
+    return view(request.app)
+
+
+class MoveIn(BaseModel):
+    by: Literal[-1, 1]
+
+
+@router.post("/goals/{gid}/steps/{sid}/move")
+async def move_step(gid: str, sid: str, body: MoveIn, request: Request):
+    g, st = _find(request.app, gid, sid)
+    i = g["steps"].index(st)
+    j = max(0, min(len(g["steps"]) - 1, i + body.by))
+    g["steps"].insert(j, g["steps"].pop(i))
+    _save(request.app)
+    return view(request.app)
+
+
+class RunIn(BaseModel):
+    feedback: str = Field(default="", max_length=4000)
+
+
+@router.post("/goals/{gid}/steps/{sid}/run")
+async def run_step(gid: str, sid: str, request: Request, body: RunIn | None = None):
+    app = request.app
+    g, st = _find(app, gid, sid)
+    if st["status"] in BUSY:
+        raise HTTPException(409, "That step is already running.")
+    st["feedback"] = (body.feedback if body else "").strip()
+    _start(app, g, st, security.caller_of(request))
+    app.state.db.audit(_who(request), "swarm.step_run", f"{g['title']} · {st['title']}")
+    return view(app)
+
+
+@router.post("/goals/{gid}/steps/{sid}/stop")
+async def stop_step(gid: str, sid: str, request: Request):
+    g, st = _find(request.app, gid, sid)
+    g["auto"] = False
+    _cancel(request.app, st)
+    _save(request.app)
+    return view(request.app)
+
+
+@router.post("/goals/{gid}/steps/{sid}/reset")
+async def reset_step(gid: str, sid: str, request: Request):
+    g, st = _find(request.app, gid, sid)
+    _cancel(request.app, st)
+    st.update(status="idle", output="", progress=[], error=None, approval=None, verdict=None, feedback="",
+              startedAt=None, finishedAt=None)
+    _save(request.app)
+    return view(request.app)
+
+
+@router.post("/goals/{gid}/steps/{sid}/accept")
+async def accept_step(gid: str, sid: str, request: Request):
+    """The step waited for review: it's good, mark it done (and go on if the goal is running)."""
+    app = request.app
+    g, st = _find(app, gid, sid)
+    if st["status"] != "review":
+        raise HTTPException(409, "That step isn't waiting for a review.")
+    st["status"] = "done"
+    app.state.db.audit(_who(request), "swarm.step_accept", f"{g['title']} · {st['title']}")
+    _after(app, g, st, security.caller_of(request))
+    _save(app)
+    return view(app)
+
+
+class ApproveIn(BaseModel):
+    approve: bool
+
+
+@router.post("/goals/{gid}/steps/{sid}/approve")
+async def approve_step(gid: str, sid: str, body: ApproveIn, request: Request):
+    """The agent asked to do something that needs an OK (like its chat's approval card)."""
+    app = request.app
+    g, st = _find(app, gid, sid)
+    if st["status"] != "approval" or not st.get("approval"):
+        raise HTTPException(409, "That step isn't waiting for an approval.")
+    ask = st["approval"]
+    try:
+        result = await app.state.agent.approve(ask["runId"], body.approve)
+    except Exception as e:  # noqa: BLE001 — shown on the tile
+        raise HTTPException(502, f"The agent couldn't take the answer: {e}") from None
+    app.state.db.audit(_who(request), "swarm.step_approve" if body.approve else "swarm.step_decline",
+                       f"{g['title']} · {st['title']}", prompt=ask.get("prompt", "")[:200])
+    note = result.get("message") or ("Approved." if body.approve else "Declined.")
+    st["output"] = (st["output"] + f"\n\n— {'You approved' if body.approve else 'You declined'}: "
+                    f"{ask.get('prompt', '')}\n{note}").strip()[-OUTPUT_MAX:]
+    st["approval"] = None
+    st["finishedAt"] = time.time()
+    if body.approve:
+        st["status"] = "review" if st["review"] else "done"
+        _after(app, g, st, security.caller_of(request))
+    else:
+        g["auto"] = False
+        st.update(status="failed", error="You declined what the agent asked to do.")
+    _save(app)
+    return view(app)
+
+
+# -- running goals ----------------------------------------------------------------------------------------------
+@router.post("/goals/{gid}/run")
+async def run_goal(gid: str, request: Request):
+    """Run the steps in order from the first one that isn't done; each done step starts the next."""
+    app = request.app
+    g, _ = _find(app, gid)
+    if not g["steps"]:
+        raise HTTPException(400, "Add a step first.")
+    if any(st["status"] in BUSY for st in g["steps"]):
+        raise HTTPException(409, "This goal is already running.")
+    nxt = next((st for st in g["steps"] if st["status"] != "done"), None)
+    if nxt is None:
+        raise HTTPException(409, "Every step is done. Reset a step to run it again.")
+    if nxt["status"] in WAITING:
+        raise HTTPException(409, f"“{nxt['title']}” is waiting for you first.")
+    g["auto"] = True
+    _start(app, g, nxt, security.caller_of(request))
+    app.state.db.audit(_who(request), "swarm.goal_run", g["title"])
+    return view(app)
+
+
+@router.post("/goals/{gid}/stop")
+async def stop_goal(gid: str, request: Request):
+    g, _ = _find(request.app, gid)
+    _stop_goal(request.app, g)
+    _save(request.app)
+    return view(request.app)
+
+
+@router.post("/run-all")
+async def run_all(request: Request):
+    """Start every goal on the board that has a step to run (each goal's steps in order, goals in parallel)."""
+    app = request.app
+    caller, started = security.caller_of(request), 0
+    for g in view(app)["goals"]:
+        if any(st["status"] in BUSY for st in g["steps"]):
+            continue
+        nxt = next((st for st in g["steps"] if st["status"] != "done"), None)
+        if nxt and nxt["status"] not in WAITING:
+            g["auto"] = True
+            _start(app, g, nxt, caller)
+            started += 1
+    app.state.db.audit(_who(request), "swarm.run_all", str(started))
+    return {**view(app), "started": started}
+
+
+def _stop_goal(app: FastAPI, g: dict) -> None:
+    g["auto"] = False
+    for st in g["steps"]:
+        _cancel(app, st)
+
+
+def _cancel(app: FastAPI, st: dict) -> None:
+    task = app.state.swarm_tasks.pop(st["id"], None)
+    if task and not task.done():
+        task.cancel()
+    if st["status"] in BUSY:
+        st.update(status="stopped", error="You stopped it.", finishedAt=time.time())
+
+
+def _semaphore(app: FastAPI) -> asyncio.Semaphore:
+    sem = getattr(app.state, "swarm_sem", None)
+    if sem is None:
+        sem = app.state.swarm_sem = asyncio.Semaphore(max(1, app.state.settings.swarm_max_parallel))
+    return sem
+
+
+def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
+    st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
+              startedAt=time.time(), finishedAt=None)
+    st["runs"] = st.get("runs", 0) + 1
+    _save(app)
+    app.state.swarm_tasks[st["id"]] = asyncio.get_running_loop().create_task(_run(app, g, st, caller))
+
+
+def _after(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
+    """A step is done: if the goal is running, start the next step that isn't done."""
+    if not g["auto"] or st["status"] != "done":
+        return
+    i = g["steps"].index(st) if st in g["steps"] else len(g["steps"])
+    nxt = next((x for x in g["steps"][i + 1:] if x["status"] != "done"), None)
+    if nxt is None or nxt["status"] in BUSY or nxt["status"] in WAITING:
+        g["auto"] = False
+        return
+    _start(app, g, nxt, caller)
+
+
+def brief(g: dict, st: dict) -> str:
+    """What the step's agent is asked: the goal, what earlier steps made, then its own task."""
+    parts = [f"You're one of several AI agents working on a goal, step by step. Your step: “{st['title']}”.",
+             f"\n# Main goal: {g['title']}"]
+    if g["description"]:
+        parts.append(g["description"])
+    if g["prompt"]:
+        parts.append(f"\n## What the goal asks\n{g['prompt']}")
+    if g["resources"]:
+        parts.append("\n## Linked resources\n" + "\n".join(f"- {r}" for r in g["resources"]))
+    earlier = [x for x in g["steps"][:g["steps"].index(st)] if x["output"] and x["status"] in ("done", "review")]
+    if earlier:
+        parts.append("\n## Results of the earlier steps")
+        for x in earlier:
+            out = x["output"] if len(x["output"]) <= CONTEXT_MAX else x["output"][:CONTEXT_MAX] + "\n…(cut)"
+            parts.append(f"\n### {x['title']}\n{out}")
+    parts.append(f"\n## Your task now: {st['title']}\n{st['prompt'] or st['title']}")
+    if st.get("feedback"):
+        parts.append(f"\n## Feedback on your last attempt (do this)\n{st['feedback']}")
+    parts.append("\nDo the task fully now; don't ask questions back. If something is missing, make a sensible "
+                 "choice and say what you assumed.")
+    return "\n".join(parts)
+
+
+async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
+    from .chat import agent_of_app
+    site = get_site(app.state.db)
+    context: dict[str, Any] = {"assistant": site.get("assistant", {}), "business": site.get("business", {}),
+                               "agentHints": [p.public_info.get("assistantHint", "") for p in app.state.plugins.values()]}
+    focus = agent_of_app(app, st["agent"]) if st["agent"] else None
+    if focus:
+        context.update(assistant={**context["assistant"], "name": focus["name"]}, agentHints=[focus["hint"]],
+                       focus=focus)
+    secrets = security.known_secrets(app)
+    turn = "swarm-" + new_id()[:8]
+    app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
+    reply: list[str] = []
+    try:
+        async for ev in app.state.agent.stream(f"swarm-{st['id']}", brief(g, st), learn=False, context=context):
+            if ev["type"] == "delta":
+                reply.append(ev["text"])
+                st["output"] = security.redact("".join(reply), secrets)[-OUTPUT_MAX:]
+            elif ev["type"] == "progress":
+                if not st["progress"] or st["progress"][-1] != ev["label"]:
+                    st["progress"] = (st["progress"] + [ev["label"]])[-20:]
+            elif ev["type"] == "error":
+                st["error"] = security.redact(ev.get("message") or "The agent failed.", secrets)
+            elif ev["type"] == "approval":
+                st["approval"] = {"runId": ev.get("runId", ""), "prompt": security.redact(ev.get("prompt", ""), secrets)}
+    finally:
+        app.state.active_turns.pop(turn, None)
+    st["output"] = security.redact("".join(reply).strip(), secrets)[-OUTPUT_MAX:]
+
+
+async def _judge(app: FastAPI, g: dict, st: dict) -> None:
+    from .evals import JUDGE
+    work = brief(g, st).split("## Your task now")[0]
+    user = f"{work}\n\n## What to check\n{st['prompt'] or 'Does the work do what the main goal asks?'}"
+    raw = await llm.complete(app, JUDGE, JUDGE_SYSTEM, user, 1500, json_mode=True, task=f"swarm judge {g['title']}")
+    try:
+        data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+    except ValueError:
+        raise llm.LlmError(f"The judge didn't answer in JSON: {raw[:200]}") from None
+    score = max(1, min(5, int(data.get("score") or 1)))
+    checks = [{"criterion": str(c.get("criterion", ""))[:120], "ok": bool(c.get("ok")), "note": str(c.get("note", ""))[:400]}
+              for c in data.get("checks") or [] if isinstance(c, dict)][:10]
+    st["verdict"] = {"score": score, "pass": score >= 4, "summary": str(data.get("summary", ""))[:800],
+                     "checks": checks, "judge": llm.label(llm.choice(app, JUDGE))}
+    lines = [f"Score {score}/5 — {'pass' if score >= 4 else 'not yet'}", st["verdict"]["summary"], ""]
+    lines += [f"{'✓' if c['ok'] else '✗'} {c['criterion']}: {c['note']}" for c in checks]
+    st["output"] = "\n".join(lines).strip()
+
+
+async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
+    try:
+        async with _semaphore(app):
+            if st["status"] != "queued":       # stopped while it waited
+                return
+            st.update(status="running", startedAt=time.time())
+            _save(app)
+            timeout = app.state.settings.swarm_step_timeout_s
+            if st["kind"] == "judge":
+                st["progress"] = ["Comparing the work with the main goal…"]
+                await asyncio.wait_for(_judge(app, g, st), timeout=timeout)
+            else:
+                await asyncio.wait_for(_ask(app, g, st, caller), timeout=timeout)
+        if st["approval"]:
+            st["status"] = "approval"
+        elif st["error"] and not st["output"]:
+            st["status"] = "failed"
+        elif st["kind"] == "judge" and not st["verdict"]["pass"]:
+            st["status"] = "review"
+        else:
+            st["status"] = "review" if st["review"] else "done"
+    except asyncio.CancelledError:
+        st.update(status="stopped", error=st.get("error") or "You stopped it.")
+        raise
+    except asyncio.TimeoutError:
+        st.update(status="failed", error="It took too long, so it was stopped.")
+    except Exception as e:  # noqa: BLE001 — shown on the tile
+        st.update(status="failed", error=security.redact(f"{e.__class__.__name__}: {e}", security.known_secrets(app)))
+    finally:
+        st["finishedAt"] = time.time()
+        app.state.swarm_tasks.pop(st["id"], None)
+        if st["status"] in ("failed", "stopped"):
+            g["auto"] = False
+        _save(app)
+    app.state.db.audit((caller.get("email") or caller.get("username") or "admin"), "swarm.step_" + st["status"],
+                       f"{g['title']} · {st['title']}")
+    _after(app, g, st, caller)
+    _save(app)

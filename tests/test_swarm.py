@@ -1,0 +1,175 @@
+"""Swarm board: goals with steps, each run by an agent in the background (in parallel), with reviews and approvals."""
+import json
+import time
+
+import httpx
+import pytest
+
+from tests.test_console import login
+from tests.test_plugins import make, plugin
+
+
+@pytest.fixture
+def c(tmp_path):
+    client = make(tmp_path, [plugin], openrouter_api_key="sk-or-test")
+    asked = []
+
+    def model(req: httpx.Request):
+        body = json.loads(req.content)
+        asked.append(body)
+        if "LLM-as-a-judge" in body["messages"][0]["content"]:
+            score = client.score
+            text = json.dumps({"score": score, "pass": score >= 4, "summary": "Close to the goal.",
+                               "checks": [{"criterion": "Covers ADT", "ok": score >= 4, "note": "seen"}]})
+        else:
+            text = "Make a 20-question HL7 quiz for integration engineers [check]."
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}], "usage": {}})
+    client.app.state.llm_transport = httpx.MockTransport(model)
+    client.asked, client.score = asked, 5
+    return client
+
+
+def wait(c, until):
+    for _ in range(200):
+        b = c.get("/api/admin/swarm").json()
+        if until(b):
+            return b
+        time.sleep(0.03)
+    raise AssertionError(f"timed out: {json.dumps(b['counts'])}")
+
+
+def goal(b, title):
+    return next(g for g in b["goals"] + b["archived"] if g["title"] == title)
+
+
+def test_admin_only_and_seeded_goals(c):
+    assert c.get("/api/admin/swarm").status_code == 401
+    login(c)
+    b = c.get("/api/admin/swarm").json()
+    assert [g["title"] for g in b["goals"]] == ["HL7 v2 Practise quiz", "Chapter of story with AI endings"]
+    hl7 = b["goals"][0]
+    assert [s["title"] for s in hl7["steps"]][:3] == ["Research", "Build Database Schema", "Build UI"]
+    assert {s["status"] for s in hl7["steps"]} == {"idle"}
+    assert [a["name"] for a in b["agents"]][0] and "demo" not in [a["id"] for a in b["agents"]]  # demo has no agentName
+    assert any(t["kind"] == "judge" for t in b["templates"]) and b["maxParallel"] == 8
+
+
+def test_goals_add_edit_archive_restore_delete(c):
+    login(c)
+    b = c.post("/api/admin/swarm/goals", json={"title": "Landing page", "steps": ["Research", "Build UI"]}).json()
+    assert [g["title"] for g in b["goals"]][-1] == "Landing page"
+    lp = goal(b, "Landing page")
+    b = c.put(f"/api/admin/swarm/goals/{lp['id']}", json={"title": "Landing page v2", "prompt": "A page",
+                                                          "resources": [" https://x.test ", ""]}).json()
+    lp = goal(b, "Landing page v2")
+    assert lp["resources"] == ["https://x.test"] and lp["prompt"] == "A page"
+    hl7 = goal(b, "HL7 v2 Practise quiz")
+    assert c.delete(f"/api/admin/swarm/goals/{hl7['id']}").status_code == 400    # archive first
+    b = c.post(f"/api/admin/swarm/goals/{hl7['id']}/archive").json()
+    assert "HL7 v2 Practise quiz" not in [g["title"] for g in b["goals"]]
+    assert [g["title"] for g in b["archived"]] == ["HL7 v2 Practise quiz"]
+    b = c.post(f"/api/admin/swarm/goals/{hl7['id']}/restore").json()      # comes back under the others
+    assert [g["title"] for g in b["goals"]] == ["Chapter of story with AI endings", "Landing page v2", "HL7 v2 Practise quiz"]
+    c.post(f"/api/admin/swarm/goals/{lp['id']}/archive")
+    b = c.delete(f"/api/admin/swarm/goals/{lp['id']}").json()
+    assert "Landing page v2" not in [g["title"] for g in b["goals"] + b["archived"]]
+
+
+def test_steps_add_edit_move_remove(c):
+    login(c)
+    g = goal(c.get("/api/admin/swarm").json(), "Chapter of story with AI endings")
+    url = f"/api/admin/swarm/goals/{g['id']}/steps"
+    b = c.post(url, json={"title": "Success metrics", "prompt": "Measure it", "review": True}).json()
+    st = goal(b, g["title"])["steps"][-1]
+    assert (st["title"], st["review"], st["status"]) == ("Success metrics", True, "idle")
+    assert c.post(url, json={"title": "X", "agent": "nobody"}).status_code == 400
+    b = c.post(f"{url}/{st['id']}/move", json={"by": -1}).json()
+    assert goal(b, g["title"])["steps"][-2]["id"] == st["id"]
+    b = c.put(f"{url}/{st['id']}", json={"title": "Metrics", "kind": "judge"}).json()
+    assert next(s for s in goal(b, g["title"])["steps"] if s["id"] == st["id"])["kind"] == "judge"
+    b = c.delete(f"{url}/{st['id']}").json()
+    assert st["id"] not in [s["id"] for s in goal(b, g["title"])["steps"]]
+
+
+def test_run_goal_goes_step_by_step_and_judge_scores(c):
+    login(c)
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+        b = c.post(f"/api/admin/swarm/goals/{g['id']}/run").json()
+        assert goal(b, g["title"])["auto"] and goal(b, g["title"])["steps"][0]["status"] in ("queued", "running", "done")
+        b = wait(c, lambda b: all(s["status"] == "done" for s in goal(b, g["title"])["steps"]))
+    steps = goal(b, g["title"])["steps"]
+    assert "Mock agent" in steps[0]["output"] and not goal(b, g["title"])["auto"]
+    judge = next(s for s in steps if s["kind"] == "judge")
+    assert judge["verdict"]["score"] == 5 and judge["output"].startswith("Score 5/5")
+    asked = next(a for a in c.asked if "LLM-as-a-judge" in a["messages"][0]["content"])["messages"][1]["content"]
+    assert "HL7 v2 Practise quiz" in asked and "### Research" in asked      # earlier results go to the judge
+
+
+def test_low_score_and_review_wait_for_you(c):
+    login(c)
+    c.score = 2
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "Chapter of story with AI endings")
+        judge = next(s for s in g["steps"] if s["kind"] == "judge")
+        b = c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/run").json()
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "review")
+        assert b["counts"]["waiting"] == 1
+        b = c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/accept").json()
+        assert next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "done"
+        assert c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{judge['id']}/accept").status_code == 409
+
+
+def test_approval_and_feedback(c):
+    login(c)
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+        url = f"/api/admin/swarm/goals/{g['id']}/steps"
+        b = c.post(url, json={"title": "Deploy", "prompt": "install the quiz on the server"}).json()
+        st = goal(b, g["title"])["steps"][-1]
+        c.post(f"{url}/{st['id']}/run", json={"feedback": "Use port 8090"})
+        b = wait(c, lambda b: goal(b, g["title"])["steps"][-1]["status"] == "approval")
+        st = goal(b, g["title"])["steps"][-1]
+        assert "install" in st["approval"]["prompt"] and st["feedback"] == "Use port 8090"
+        b = c.post(f"{url}/{st['id']}/approve", json={"approve": True}).json()
+        st = goal(b, g["title"])["steps"][-1]
+        assert st["status"] == "done" and "Done (mock)" in st["output"] and st["approval"] is None
+
+
+def test_parallel_limit_queues_and_stop(tmp_path):
+    c = make(tmp_path, [plugin], swarm_max_parallel=1)
+    c.app.state.agent.delay = 0.05
+    login(c)
+    with c:
+        b = c.post("/api/admin/swarm/run-all").json()
+        assert b["started"] == 2
+        b = wait(c, lambda b: b["counts"]["running"] == 1 and b["counts"]["queued"] == 1)
+        queued = next(g for g in b["goals"] if g["steps"][0]["status"] == "queued")
+        b = c.post(f"/api/admin/swarm/goals/{queued['id']}/stop").json()
+        st = goal(b, queued["title"])["steps"][0]
+        assert st["status"] == "stopped" and not goal(b, queued["title"])["auto"]
+        for g in b["goals"]:
+            c.post(f"/api/admin/swarm/goals/{g['id']}/stop")
+
+
+def test_board_survives_restart_and_running_steps_stop(tmp_path):
+    c = make(tmp_path, [plugin])
+    c.app.state.agent.delay = 0.2
+    login(c)
+    with c:
+        g = c.get("/api/admin/swarm").json()["goals"][0]
+        c.post(f"/api/admin/swarm/goals/{g['id']}/run")
+        c.post("/api/admin/swarm/goals", json={"title": "Mine"})
+    c2 = make(tmp_path, [plugin])
+    login(c2)
+    b = c2.get("/api/admin/swarm").json()
+    assert [x["title"] for x in b["goals"]][-1] == "Mine" and len(b["goals"]) == 3     # not seeded twice
+    assert goal(b, g["title"])["steps"][0]["status"] in ("stopped", "done")
+
+
+def test_prompt_helper(c):
+    login(c)
+    assert c.post("/api/admin/swarm/help", json={}).status_code == 400
+    r = c.post("/api/admin/swarm/help", json={"title": "HL7 v2 Practise quiz", "resources": ["https://hl7.org"]}).json()
+    assert "[check]" in r["prompt"] and r["model"].startswith("anthropic/claude-haiku")
+    assert "https://hl7.org" in c.asked[-1]["messages"][1]["content"]

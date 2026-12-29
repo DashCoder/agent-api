@@ -93,10 +93,26 @@ to write skills or memory, for faster, side-effect-free replies.
 | GET/POST/DELETE | `/api/admin/knowledge[/{id}]` | admin | Knowledge sources |
 | GET | `/api/admin/hermes` | admin | Hermes status, skills, dashboard URL |
 | GET | `/api/admin/audit` | admin | Audit trail (core and plugins) |
+| GET | `/api/admin/swarm` | admin | Swarm board: goals, their steps and what each agent is doing |
+| POST | `/api/admin/swarm/goals[/{id}/run\|stop\|archive\|restore]`, `/run-all`, `/help` | admin | Add, run, stop, archive goals; the prompt helper |
+| POST | `/api/admin/swarm/goals/{id}/steps[/{step}/run\|stop\|accept\|approve\|reset\|move]` | admin | Add and run steps; accept a review, approve an agent's request |
 | POST | `/api/mcp` | Hermes (Bearer `MCP_KEY`) | MCP tools contributed by plugins |
 
 Visitors are identified by a signed session cookie. Once they verify an email, their sessions, saved replies and
 uploads move to that email.
+
+## Swarm board
+
+Many agents working in parallel, on a board like Jira's (`app/routers/swarm.py`, the **Swarm** tab in agent-ui).
+Each row is a goal: a **Main goal** (label, description, prompt, linked resources) and steps to its right, each done
+by one agent with the goal, the earlier steps' results and its own task. A **Preview and LLM as a judge** step scores
+the work against the goal with the Eval judge model. Steps end as *done*, *check it* (review is on, or the judge
+gave under 4/5), *needs approval* (the agent asked to do something risky), *failed* or *stopped*. **Run goal** runs
+the steps in order and pauses at anything that waits for you; **Run all goals** starts every goal at once.
+
+- `SWARM_MAX_PARALLEL` (default 8): steps running at the same time; the rest queue.
+- `SWARM_STEP_TIMEOUT_S` (default 1800): a step running longer is stopped.
+- With a local model, also set `OLLAMA_NUM_PARALLEL` (e.g. 4) on the Ollama side, or the agents take turns.
 
 ## Project layout
 

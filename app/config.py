@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     hermes_model: str = "hermes-agent"
     hermes_home: Path = Path("~/.hermes")   # read for the model Hermes is set to use (shown on Model & tools)
     hermes_timeout_s: float = 300.0
+    swarm_max_parallel: int = 8             # Swarm board: steps running at once; the rest wait their turn
+    swarm_step_timeout_s: float = 1800.0    # a Swarm step that runs longer than this is stopped
     # Where admins open the full Hermes dashboard (e.g. a Tailscale Serve URL).
     hermes_dashboard_url: str = ""
     # How agent-api restarts Hermes after the admin changes its model on Model & tools.
