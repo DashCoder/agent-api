@@ -283,3 +283,111 @@ def test_swarm_cost_from_openrouter_and_estimates(tmp_path):
     _, _, st = run(tmp_path / "b", {"prompt_tokens": 2000, "completion_tokens": 400})
     assert st["activity"]["costEstimated"] and st["activity"]["cost"] == round((2000 * 0.10 + 400 * 0.50) / 1e6, 6)
     assert "≈ US$" in st["log"][-1]["text"]
+
+
+def test_swarm_goal_model_and_openrouter_keys(tmp_path):
+    """A goal can run on its own model, with its own OpenRouter key; the board has a default for both."""
+    import time as _t
+    seen = []
+
+    def fake(req):
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": []})
+        if req.url.path == "/api/v1/key":                      # the key test on save
+            ok = req.headers["authorization"] != "Bearer sk-or-v1-badbadbadbad"
+            return httpx.Response(200 if ok else 401, json={"data": {"limit": 5}})
+        body = json.loads(req.content)
+        seen.append((req.url.path, body["model"], req.headers.get("authorization", "")))
+        if req.url.path == "/api/chat":
+            return httpx.Response(200, text=chunks({"content": "local"}))
+        return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": "cloud"}}]}) + "\n\ndata: [DONE]\n\n")
+
+    c = make(tmp_path, fake, openrouter_api_key="sk-or-v1-serverserver01")
+    c.app.state.llm_transport = httpx.MockTransport(fake)
+    login(c)
+
+    def run(gi):
+        g = c.get("/api/admin/swarm").json()["goals"][gi]
+        st = g["steps"][0]
+        c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}/run")
+        for _ in range(100):
+            st = c.get("/api/admin/swarm").json()["goals"][gi]["steps"][0]
+            if st["status"] not in ("queued", "running"):
+                return st
+            _t.sleep(0.03)
+
+    with c:
+        b = c.get("/api/admin/swarm").json()
+        s = b["settings"]
+        assert s["canChooseModel"] and s["key"] == {"source": "server", "hint": "…er01"}
+        assert "anthropic/claude-haiku-5.5" in s["suggestions"]["openrouter"]
+        assert [(p["id"], p["model"], p["ready"]) for p in s["presets"]] == [
+            ("local", "qwen3.6:35b-a3b", True), ("claude", "anthropic/claude-sonnet-5.5", True),
+            ("openai", "openai/gpt-6.1-terra", True), ("google", "google/gemini-4-argon", True),
+            ("meta", "meta/muse-spark-open", True)]
+        from app import llm as _llm
+        assert all(_llm.price("openrouter", p["model"]) for p in s["presets"][1:])     # every preset has a price
+        hl7, story = b["goals"]
+        assert hl7["uses"]["model"]["from"] == "chat"
+
+        # board default: an OpenRouter model, with the Swarm board's own key
+        assert c.put("/api/admin/swarm/key", json={"key": "sk-or-v1-badbadbadbad"}).status_code == 400
+        assert c.put("/api/admin/swarm/key", json={"key": "nope"}).status_code == 400
+        b = c.put("/api/admin/swarm/key", json={"key": "sk-or-v1-boardboard02"}).json()
+        assert b["settings"]["key"] == {"source": "board", "hint": "…rd02"}
+        assert "sk-or-v1-boardboard02" not in json.dumps(b)                 # never sent back
+        assert c.put("/api/admin/swarm/settings", json={"provider": "openrouter", "model": ""}).status_code == 400
+        c.put("/api/admin/swarm/settings", json={"provider": "openrouter", "model": "anthropic/claude-haiku-5.5", "owner": "acme"})
+        assert run(0)["status"] == "done"
+        assert seen[-1] == ("/api/v1/chat/completions", "anthropic/claude-haiku-5.5", "Bearer sk-or-v1-boardboard02")
+
+        # one goal: its own model (local) — and another goal with its own key
+        hl7 = c.get("/api/admin/swarm").json()["goals"][0]
+        c.put(f"/api/admin/swarm/goals/{hl7['id']}", json={"title": hl7["title"], "model": {"provider": "ollama", "model": "qwen3:8b"}})
+        assert run(0)["status"] == "done" and seen[-1][:2] == ("/api/chat", "qwen3:8b")
+        story = c.get("/api/admin/swarm").json()["goals"][1]
+        b = c.put("/api/admin/swarm/key", json={"key": "sk-or-v1-clientclient3", "goal": story["id"]}).json()
+        assert b["goals"][1]["uses"]["key"] == "goal" and b["goals"][1]["uses"]["keyHint"] == "…ent3"
+        assert run(1)["status"] == "done"
+        assert seen[-1] == ("/api/v1/chat/completions", "anthropic/claude-haiku-5.5", "Bearer sk-or-v1-clientclient3")
+        assert b["github"]["owner"] == "acme"
+        # removing keys falls back: goal → board → server
+        c.put("/api/admin/swarm/key", json={"key": "", "goal": story["id"]})
+        b = c.put("/api/admin/swarm/key", json={"key": ""}).json()
+        assert b["settings"]["key"]["source"] == "server" and b["goals"][1]["uses"]["key"] is None
+
+
+def test_hermes_mode_goal_model_runs_builds_directly_but_commit_stays_on_hermes(tmp_path):
+    """With Hermes, a goal's chosen model runs the build steps; Commit/Deploy still go to Hermes (terminal, git)."""
+    import time as _t
+    from app.direct import DirectAgent
+    seen = []
+
+    def fake(req):
+        seen.append(json.loads(req.content)["model"])
+        return httpx.Response(200, text=chunks({"content": "<h1>built</h1>"}))
+
+    s = Settings(hermes_mode="hermes", data_dir=tmp_path, admin_password="secret", secret_key="t", mcp_key="k",
+                 ollama_url="http://ollama:11434", _env_file=None)
+    c = TestClient(create_app(s, plugins=[plugin]))
+    c.app.state.swarm_direct = DirectAgent(s, c.app, transport=httpx.MockTransport(fake))
+    login(c)
+    with c:
+        b = c.get("/api/admin/swarm").json()
+        assert b["settings"]["canChooseModel"] and b["settings"]["mode"] == "hermes"
+        g = b["goals"][0]
+        assert g["uses"]["model"]["from"] == "hermes"
+        c.put(f"/api/admin/swarm/goals/{g['id']}", json={"title": g["title"], "model": {"provider": "ollama", "model": "qwen3:14b"}})
+        ui = next(x for x in g["steps"] if x["title"] == "Build UI")
+        c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{ui['id']}/run")
+        for _ in range(100):
+            st = next(x for x in c.get("/api/admin/swarm").json()["goals"][0]["steps"] if x["id"] == ui["id"])
+            if st["status"] not in ("queued", "running"):
+                break
+            _t.sleep(0.03)
+    assert st["status"] == "done" and seen == ["qwen3:14b"] and "built" in st["output"]
+    assert st["activity"]["model"].startswith("qwen3:14b")
+    from app.routers.swarm import runner
+    commit = next(x for x in g["steps"] if x["title"] == "Commit")
+    board_g = c.app.state.swarm["goals"][0]
+    assert runner(c.app, board_g, commit) is None                        # Commit goes to Hermes

@@ -124,8 +124,19 @@ class DirectAgent:
         self.s, self.app, self.use_tools, self.transport = s, app, tools, transport
 
     # ------------------------------------------------------------------ helpers
-    def _endpoint(self, engine: str | None = None) -> tuple[dict[str, str], str, dict[str, str]]:
-        """The model for this reply: the one picked in the chat box (local / OpenRouter), else Chat's model."""
+    def _endpoint(self, engine: str | None = None, override: dict[str, str] | None = None
+                  ) -> tuple[dict[str, str], str, dict[str, str]]:
+        """The model for this reply: one chosen for this run (the Swarm board's goal model, with its own OpenRouter
+        key), else the one picked in the chat box (local / OpenRouter), else Chat's model."""
+        if override and override.get("provider") in ("ollama", "openrouter") and override.get("model"):
+            c = {"provider": override["provider"], "model": override["model"]}
+            if c["provider"] == "ollama":
+                return c, f"{self.s.ollama_url.rstrip('/')}/v1", {}
+            key = override.get("key") or self.s.openrouter_api_key
+            if not key:
+                raise llm.LlmError("No OpenRouter key: add one on the Swarm board or in Settings & keys")
+            return c, llm.OPENROUTER_URL, {"Authorization": f"Bearer {key}", "HTTP-Referer": "https://inagentic.ai",
+                                           "X-Title": "InAgentic"}
         c = llm.choice(self.app, AGENT)
         if engine == "openrouter":
             c = llm.choice(self.app, CLOUD)
@@ -245,7 +256,7 @@ class DirectAgent:
                      context: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         from .routers.mcp import call_tool
         try:
-            c, base, headers = self._endpoint(context.get("engine"))
+            c, base, headers = self._endpoint(context.get("engine"), context.get("model"))
         except llm.LlmError as e:
             yield {"type": "error", "message": str(e)}
             return

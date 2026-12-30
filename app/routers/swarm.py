@@ -160,6 +160,7 @@ def default_code(title: str) -> dict[str, Any]:
 def _goal(g: dict[str, Any], order: int, seed: bool = False) -> dict[str, Any]:
     return {"id": new_id()[:10], "title": g["title"], "description": g.get("description", ""),
             "code": dict(g.get("code") or default_code(g["title"])),
+            "model": dict(g.get("model") or {"provider": "", "model": ""}),
             "prompt": g.get("prompt", ""), "resources": list(g.get("resources") or []), "archived": False,
             "order": order, "seed": seed, "auto": False, "until": None, "iteration": 1, "createdAt": time.time(),
             "steps": [_step(t) for t in g.get("steps") or []]}
@@ -248,10 +249,16 @@ def view(app: FastAPI) -> dict[str, Any]:
         g["spent"] = {"cost": round((done or 0) + sum(a["cost"] for a in live), 5) if done is not None or live else None,
                       "estimated": est or any(a.get("costEstimated") for a in live)}
     count["cost"] = round(sum(g["spent"]["cost"] or 0 for g in goals if not g["archived"]), 5)
+    keys = _keys(app)
+    for g in goals:          # what each goal runs on (model and key), shown on its tile
+        m = model_for(app, g)
+        g["uses"] = {"model": m, "label": llm.label(m) if m.get("provider") else "Hermes' own model",
+                     "key": "goal" if keys.get(g["id"]) else None, "keyHint": _hint(keys[g["id"]]) if keys.get(g["id"]) else ""}
     return {"goals": [g for g in goals if not g["archived"]], "archived": [g for g in goals if g["archived"]],
             "agents": agents(app), "templates": TEMPLATES, "counts": count,
-            "github": {"owner": app.state.settings.swarm_github_owner, "agent": app.state.settings.swarm_github_agent,
+            "github": {"owner": settings(app)["owner"], "agent": settings(app)["agent"],
                        "protected": sorted(PROTECTED_REPOS)},
+            "settings": _settings_view(app),
             "maxParallel": app.state.settings.swarm_max_parallel}
 
 
@@ -290,6 +297,184 @@ async def run_detail(rid: str, request: Request):
     return row
 
 
+# -- board settings: default model, OpenRouter key, GitHub ------------------------------------------------------
+SETTINGS_KEY = "swarm.settings"
+# One-click models on each goal (OpenRouter ids, December 2026). Change them to the models you like.
+CLOUD_PRESETS = [
+    ("claude", "Claude Sonnet 5.5", "Claude", "anthropic/claude-sonnet-5.5",
+     "Anthropic's all-rounder, strong at building apps; US$2 in / US$10 out per million tokens"),
+    ("openai", "OpenAI GPT-6.1 Terra", "GPT-6.1", "openai/gpt-6.1-terra",
+     "OpenAI's mid-tier model for everyday coding and writing; US$1 in / US$5 out per million tokens"),
+    ("google", "Google Gemini 4 Argon", "Gemini 4", "google/gemini-4-argon",
+     "Google's flagship reasoning model for software engineering; US$4 in / US$20 out per million tokens"),
+    ("meta", "Meta Muse Spark Open", "Meta Muse", "meta/muse-spark-open",
+     "Meta's open-weight model trained for agentic coding; US$1.25 in / US$4.25 out per million tokens"),
+]
+KEYS = "swarm.keys"                     # encrypted OpenRouter keys: "_board" and one per goal id (never sent back)
+MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,160}$")
+
+
+def settings(app: FastAPI) -> dict[str, Any]:
+    s = app.state.db.get_setting(SETTINGS_KEY) or {}
+    return {"provider": s.get("provider", ""), "model": s.get("model", ""),
+            "owner": s.get("owner", app.state.settings.swarm_github_owner),
+            "agent": s.get("agent", app.state.settings.swarm_github_agent)}
+
+
+def _keys(app: FastAPI) -> dict[str, str]:
+    from .. import options
+    f = options._fernet(app.state.settings.secret_key)
+    out = {}
+    for k, enc in (app.state.db.get_setting(KEYS) or {}).items():
+        try:
+            out[k] = f.decrypt(enc.encode()).decode()
+        except Exception:  # noqa: BLE001 — SECRET_KEY changed: the key is gone, ask for it again
+            pass
+    return out
+
+
+def _save_key(app: FastAPI, who: str, key: str | None) -> None:
+    from .. import options
+    stored = app.state.db.get_setting(KEYS) or {}
+    if key:
+        stored[who] = options._fernet(app.state.settings.secret_key).encrypt(key.encode()).decode()
+    else:
+        stored.pop(who, None)
+    app.state.db.set_setting(KEYS, stored)
+    app.state.extra_secrets = list({*getattr(app.state, "extra_secrets", []), *(_keys(app).values())})  # redacted too
+
+
+def _hint(key: str) -> str:
+    return f"…{key[-4:]}" if len(key) > 8 else "set"
+
+
+def key_for(app: FastAPI, g: dict) -> tuple[str, str]:
+    """The OpenRouter key a goal's runs use, and where it comes from: goal / board / server / none."""
+    keys = _keys(app)
+    if keys.get(g["id"]):
+        return keys[g["id"]], "goal"
+    if keys.get("_board"):
+        return keys["_board"], "board"
+    if app.state.settings.openrouter_api_key:
+        return app.state.settings.openrouter_api_key, "server"
+    return "", "none"
+
+
+SHIP = re.compile(r"commit|deploy|push|release|merge", re.I)
+
+
+def runner(app: FastAPI, g: dict, st: dict):
+    """Who runs a step with a chosen model. Direct mode: the usual agent. Hermes mode: a direct agent for build
+    steps (Hermes keeps its own model), but Commit/Deploy stay on Hermes: they need its terminal and git.
+    None: the usual agent with its usual model."""
+    s = app.state.settings
+    m = model_for(app, g)
+    if m["from"] not in ("goal", "board"):
+        return None
+    if s.hermes_mode == "direct":
+        return app.state.agent
+    if s.hermes_mode == "hermes" and not SHIP.search(st["title"]):
+        if getattr(app.state, "swarm_direct", None) is None:
+            from ..direct import DirectAgent
+            app.state.swarm_direct = DirectAgent(s, app)
+        return app.state.swarm_direct
+    return None
+
+
+def model_for(app: FastAPI, g: dict) -> dict[str, str]:
+    """The model a goal's agent steps use: the goal's own, else the board's default, else Chat's model."""
+    m = g.get("model") or {}
+    if m.get("provider") and m.get("model"):
+        return {"provider": m["provider"], "model": m["model"], "from": "goal"}
+    b = settings(app)
+    if b["provider"] and b["model"]:
+        return {"provider": b["provider"], "model": b["model"], "from": "board"}
+    try:
+        c = llm.choice(app, "chat")
+        return {**c, "from": "chat"}
+    except llm.LlmError:
+        return {"provider": "", "model": "", "from": "hermes"}
+
+
+def _settings_view(app: FastAPI) -> dict[str, Any]:
+    keys = _keys(app)
+    s = settings(app)
+    server = app.state.settings.openrouter_api_key
+    try:
+        chat = llm.label(llm.choice(app, "chat"))
+    except llm.LlmError:
+        chat = ""
+    cloud = bool(keys.get("_board") or server)
+    presets = [   # one click to try a build on each (the goal's tile and the step's "Run with")
+        {"id": "local", "label": "Local Qwen (open-weight)", "short": "Local Qwen", "provider": "ollama",
+         "model": app.state.settings.direct_model, "note": "Free and private, runs on this machine; slow for big builds",
+         "ready": True},
+        *({"id": i, "label": label, "short": short, "provider": "openrouter", "model": model, "note": note, "ready": cloud}
+          for i, label, short, model, note in CLOUD_PRESETS),
+    ]
+    mode = app.state.settings.hermes_mode
+    return {**s, "chatModel": chat, "canChooseModel": mode in ("direct", "hermes"), "mode": mode, "presets": presets,
+            "suggestions": {"ollama": sorted({app.state.settings.direct_model, *llm.SUGGESTIONS["ollama"]}),
+                            "openrouter": llm.SUGGESTIONS["openrouter"]},
+            "key": {"source": "board" if keys.get("_board") else "server" if server else "none",
+                    "hint": _hint(keys.get("_board") or server) if (keys.get("_board") or server) else ""}}
+
+
+class SettingsIn(BaseModel):
+    provider: Literal["", "ollama", "openrouter"] = ""
+    model: str = Field(default="", max_length=160)
+    owner: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_.-]*$")
+    agent: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_.-]*$")
+
+
+def _check_model(provider: str, model: str) -> None:
+    if bool(provider) != bool(model):
+        raise HTTPException(400, "Pick both where the model runs and its name, or neither (use the default).")
+    if model and not MODEL_RE.fullmatch(model):
+        raise HTTPException(400, "That doesn't look like a model name.")
+
+
+@router.put("/settings")
+async def save_settings(body: SettingsIn, request: Request):
+    _check_model(body.provider, body.model.strip())
+    request.app.state.db.set_setting(SETTINGS_KEY, {**body.model_dump(), "model": body.model.strip()})
+    request.app.state.db.audit(_who(request), "swarm.settings", body.model or "default", owner=body.owner)
+    return view(request.app)
+
+
+class KeyIn(BaseModel):
+    key: str = Field(default="", max_length=300)      # empty: remove it (fall back to the board's / server's key)
+    goal: str | None = Field(default=None, max_length=20)
+    test: bool = True
+
+
+@router.put("/key")
+async def save_key(body: KeyIn, request: Request):
+    """An OpenRouter key for the Swarm board, or for one goal (e.g. to bill a client's work to their own key).
+    Stored encrypted, never shown again (only its last 4 characters)."""
+    app = request.app
+    who = "_board"
+    if body.goal:
+        _find(app, body.goal)
+        who = body.goal
+    key = body.key.strip()
+    if key:
+        if not re.fullmatch(r"sk-or-[A-Za-z0-9_-]{10,}", key):
+            raise HTTPException(400, "An OpenRouter key starts with sk-or- (openrouter.ai → Keys).")
+        if body.test:
+            from .. import options
+            try:
+                ok, msg = await options.run_test("openrouter", {"OPENROUTER_API_KEY": key},
+                                                 getattr(app.state, "llm_transport", None))
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, f"Couldn't reach OpenRouter ({e.__class__.__name__})"
+            if not ok:
+                raise HTTPException(400, f"That key didn't work: {msg}.")
+    _save_key(app, who, key or None)
+    app.state.db.audit(_who(request), "swarm.key_set" if key else "swarm.key_removed", who)
+    return view(app)
+
+
 # -- goals ------------------------------------------------------------------------------------------------------
 class CodeIn(BaseModel):
     owner: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_.-]*$")
@@ -298,9 +483,15 @@ class CodeIn(BaseModel):
     create: bool = True
 
 
+class ModelIn(BaseModel):
+    provider: Literal["", "ollama", "openrouter"] = ""
+    model: str = Field(default="", max_length=160)
+
+
 class GoalIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     code: CodeIn | None = None
+    model: ModelIn | None = None
     description: str = Field(default="", max_length=4000)
     prompt: str = Field(default="", max_length=12000)
     resources: list[str] = Field(default_factory=list, max_length=30)
@@ -317,6 +508,9 @@ def _clean(body: GoalIn) -> dict[str, Any]:
         if code["branch"] in ("main", "master"):
             raise HTTPException(400, "Use a branch for review, not main: the agent opens a pull request into main.")
         out["code"] = code
+    if body.model is not None:
+        _check_model(body.model.provider, body.model.model.strip())
+        out["model"] = {"provider": body.model.provider, "model": body.model.model.strip()}
     return out
 
 
@@ -818,16 +1012,26 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     if focus:
         context.update(assistant={**context["assistant"], "name": focus["name"]}, agentHints=[focus["hint"]],
                        focus=focus)
-    secrets = security.known_secrets(app)
+    agent = runner(app, g, st)
+    m = model_for(app, g)
+    if m["from"] in ("goal", "board") and agent is not None:
+        key, _ = key_for(app, g)
+        context["model"] = {"provider": m["provider"], "model": m["model"], "key": key}
+    elif m["provider"] == "openrouter" and app.state.settings.hermes_mode == "direct":
+        key, source = key_for(app, g)
+        if source in ("goal", "board"):
+            context["model"] = {"provider": "openrouter", "model": m["model"], "key": key}
+    agent = agent or app.state.agent
+    secrets = [*security.known_secrets(app), *_keys(app).values()]
     turn = "swarm-" + new_id()[:8]
     app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
     reply: list[str] = []
-    prompt = brief(g, st, app.state.settings.swarm_github_owner)
+    prompt = brief(g, st, settings(app)["owner"])
     note(st, f"Sent the task: {len(prompt):,} characters (about {len(prompt) // 4:,} tokens) with the goal and "
              f"{sum(1 for x in g['steps'][:g['steps'].index(st)] if x['output'])} earlier results")
     started = time.time()
     try:
-        async for ev in app.state.agent.stream(f"swarm-{st['id']}", prompt, learn=False, context=context):
+        async for ev in agent.stream(f"swarm-{st['id']}", prompt, learn=False, context=context):
             if ev["type"] == "delta":
                 if not reply:
                     note(st, f"First words after {_mins(time.time() - started)}: it has read the task and is writing")
@@ -919,12 +1123,14 @@ async def _judge(app: FastAPI, g: dict, st: dict) -> None:
     st["output"] = "\n".join(lines).strip()
 
 
-def model_of(app: FastAPI, st: dict) -> str:
+def model_of(app: FastAPI, st: dict, g: dict | None = None) -> str:
     """Which model did the step's work (for the run log)."""
     from .evals import JUDGE
     try:
         if st["kind"] == "judge":
             return llm.label(llm.choice(app, JUDGE))
+        if g is not None and runner(app, g, st) is not None:
+            return llm.label(model_for(app, g))
         if app.state.settings.hermes_mode == "direct":
             return llm.label(llm.choice(app, "chat"))
     except llm.LlmError:
@@ -946,7 +1152,8 @@ def _log(app: FastAPI, g: dict, st: dict) -> None:
             "seconds, output_chars, score, feedback, error, output, tokens_in, tokens_out, cost, cost_estimated) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_id()[:12], st["startedAt"], g["id"], g["title"], st["id"], st["title"], st["kind"],
-             "LLM judge" if st["kind"] == "judge" else agent, model_of(app, st), g.get("iteration", 1),
+             "LLM judge" if st["kind"] == "judge" else agent, (st.get("activity") or {}).get("model") or model_of(app, st, g),
+             g.get("iteration", 1),
              st.get("runs", 1), st["status"], round((st.get("finishedAt") or time.time()) - st["startedAt"], 1),
              len(st["output"]), v.get("score"), st.get("feedback", ""), st.get("error"), st["output"][:20_000],
              a.get("tokensIn") or None, a.get("tokensOut") or None, a.get("cost"), int(bool(a.get("costEstimated")))))
@@ -960,7 +1167,7 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
             if st["status"] != "queued":       # stopped while it waited
                 return
             st.update(status="running", startedAt=time.time())
-            _activity(st, model=model_of(app, st), chars=0, tokensIn=0, tokensOut=0, rounds=0)
+            _activity(st, model=model_of(app, st, g), chars=0, tokensIn=0, tokensOut=0, rounds=0)
             note(st, f"Started: {'the LLM judge' if st['kind'] == 'judge' else 'agent'} using {st['activity']['model']}")
             _save(app)
             timeout = app.state.settings.swarm_step_timeout_s
