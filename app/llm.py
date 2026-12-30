@@ -30,7 +30,7 @@ SUGGESTIONS = {
     # December 2026 (OpenRouter retires older models; a 404 "no longer available" means pick another here)
     "openrouter": ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-6.3-astra",
                    "openai/gpt-6.1-terra", "openai/gpt-6-luna", "google/gemini-4-argon", "google/gemini-4-hydrogen",
-                   "google/gemini-3.8-flash", "meta/muse-wonder", "meta/muse-spark-open",
+                   "google/gemini-3.8-flash", "moonshotai/kimi-k3.1-pro", "meta/muse-wonder", "meta/muse-spark-open",
                    "deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3"],
     "bedrock": ["eu.anthropic.claude-sonnet-4-5-20250929-v1:0", "eu.anthropic.claude-haiku-4-5-20251001-v1:0"],
 }
@@ -125,7 +125,7 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-sonnet-4-5": (3.0, 15.0), "claude-haiku-4-5": (1.0, 5.0),
     "gpt-6.3-astra": (8.0, 40.0), "gpt-6.1-terra": (1.0, 5.0), "gpt-6-luna": (0.10, 0.50),
     "gemini-4-argon": (4.0, 20.0), "gemini-4-hydrogen": (1.5, 7.5),
-    "muse-wonder": (4.0, 20.0), "muse-spark-open": (1.25, 4.25),
+    "muse-wonder": (4.0, 20.0), "muse-spark-open": (1.25, 4.25), "kimi-k3.1-pro": (0.30, 8.0),
 }
 
 

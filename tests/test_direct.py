@@ -322,11 +322,11 @@ def test_swarm_goal_model_and_openrouter_keys(tmp_path):
         assert s["canChooseModel"] and s["key"] == {"source": "server", "hint": "…er01"}
         assert "anthropic/claude-haiku-5.5" in s["suggestions"]["openrouter"]
         assert [(p["id"], p["model"], p["ready"]) for p in s["presets"]] == [
-            ("local", "qwen3.6:35b-a3b", True), ("claude", "anthropic/claude-sonnet-5.5", True),
-            ("openai", "openai/gpt-6.1-terra", True), ("google", "google/gemini-4-argon", True),
-            ("meta", "meta/muse-spark-open", True)]
+            ("claude", "anthropic/claude-sonnet-5.5", True), ("openai", "openai/gpt-6.1-terra", True),
+            ("google", "google/gemini-4-argon", True), ("kimi", "moonshotai/kimi-k3.1-pro", True),
+            ("local", "qwen3.6:35b-a3b", True)]
         from app import llm as _llm
-        assert all(_llm.price("openrouter", p["model"]) for p in s["presets"][1:])     # every preset has a price
+        assert all(_llm.price("openrouter", p["model"]) for p in s["presets"][:4])     # every preset has a price
         hl7, story = b["goals"]
         assert hl7["uses"]["model"]["from"] == "chat"
 

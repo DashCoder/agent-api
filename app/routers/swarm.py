@@ -307,8 +307,8 @@ CLOUD_PRESETS = [
      "OpenAI's mid-tier model for everyday coding and writing; US$1 in / US$5 out per million tokens"),
     ("google", "Google Gemini 4 Argon", "Gemini 4", "google/gemini-4-argon",
      "Google's flagship reasoning model for software engineering; US$4 in / US$20 out per million tokens"),
-    ("meta", "Meta Muse Spark Open", "Meta Muse", "meta/muse-spark-open",
-     "Meta's open-weight model trained for agentic coding; US$1.25 in / US$4.25 out per million tokens"),
+    ("kimi", "Kimi K3.1 Pro", "Kimi", "moonshotai/kimi-k3.1-pro",
+     "Moonshot AI's flagship, built for long coding tasks; US$0.30 in / US$8 out per million tokens"),
 ]
 KEYS = "swarm.keys"                     # encrypted OpenRouter keys: "_board" and one per goal id (never sent back)
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,160}$")
@@ -405,12 +405,13 @@ def _settings_view(app: FastAPI) -> dict[str, Any]:
     except llm.LlmError:
         chat = ""
     cloud = bool(keys.get("_board") or server)
-    presets = [   # one click to try a build on each (the goal's tile and the step's "Run with")
-        {"id": "local", "label": "Local Qwen (open-weight)", "short": "Local Qwen", "provider": "ollama",
-         "model": app.state.settings.direct_model, "note": "Free and private, runs on this machine; slow for big builds",
-         "ready": True},
+    presets = [   # one click to try a build on each (the goal's tile and the step's "Run with"), in this order
         *({"id": i, "label": label, "short": short, "provider": "openrouter", "model": model, "note": note, "ready": cloud}
           for i, label, short, model, note in CLOUD_PRESETS),
+        {"id": "local", "label": f"Ollama: {app.state.settings.direct_model} (local)", "short": "Ollama", "provider": "ollama",
+         "model": app.state.settings.direct_model,
+         "note": "Free and private: runs in Ollama on this machine, nothing leaves it; slow for big builds",
+         "ready": True},
     ]
     mode = app.state.settings.hermes_mode
     return {**s, "chatModel": chat, "canChooseModel": mode in ("direct", "hermes"), "mode": mode, "presets": presets,
