@@ -377,6 +377,7 @@ def key_for(app: FastAPI, g: dict) -> tuple[str, str]:
 
 
 SHIP = re.compile(r"commit|deploy|push|release|merge", re.I)
+PAGE_STEP = re.compile(r"\b(build|ui|page|site|website|front.?end|html|app|improve|fix)\b", re.I)
 
 
 def runner(app: FastAPI, g: dict, st: dict):
@@ -1039,6 +1040,10 @@ def _recost(st: dict) -> None:
 
 
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
+    if st.get("feedback") and st["output"]:      # a re-run with changes: it gets its own last result to change
+        if not hasattr(app.state, "swarm_prev"):
+            app.state.swarm_prev = {}
+        app.state.swarm_prev[st["id"]] = full_output(app, st)
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
               startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={}, git={}, outputSize=0)
     app.state.db.execute("DELETE FROM settings WHERE key = ?", (f"swarm.out.{st['id']}",))
@@ -1066,7 +1071,7 @@ def _after(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     _start(app, g, nxt, caller)
 
 
-def brief(g: dict, st: dict, default_owner: str = "", github: bool = False) -> str:
+def brief(g: dict, st: dict, default_owner: str = "", github: bool = False, prev: str = "") -> str:
     """What the step's agent is asked: the goal, what earlier steps made, then its own task."""
     parts = [f"You're one of several AI agents working on a goal, step by step. Your step: “{st['title']}”.",
              f"\n# Main goal: {g['title']}"]
@@ -1099,7 +1104,14 @@ def brief(g: dict, st: dict, default_owner: str = "", github: bool = False) -> s
             parts.append(f"\n### {x['title']}\n{out}")
     parts.append(f"\n## Your task now: {st['title']}\n{st['prompt'] or st['title']}")
     if st.get("feedback"):
+        if prev:
+            parts.append("\n## Your last result (change it as asked below; don't start over)\n" + prev[:150_000])
         parts.append(f"\n## Feedback on your last attempt (do this)\n{st['feedback']}")
+    if st["kind"] == "agent" and PAGE_STEP.search(st["title"] + " " + (st.get("prompt") or "")) \
+            and not SHIP.search(st["title"]):
+        parts.append("\nThe person checks your work in a preview, so end your reply with the complete main page "
+                     "(index.html, with its CSS and JavaScript inline) in one ```html code block — even if you also "
+                     "saved or committed the files. Never shorten it with “…” or “rest unchanged”.")
     parts.append("\nDo the task fully now; don't ask questions back. If something is missing, make a sensible "
                  "choice and say what you assumed.")
     return "\n".join(parts)
@@ -1124,12 +1136,14 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
         if source in ("goal", "board"):
             context["model"] = {"provider": "openrouter", "model": m["model"], "key": key}
     agent = agent or app.state.agent
+    context["maxTokens"] = app.state.settings.swarm_max_tokens
     secrets = [*security.known_secrets(app), *_keys(app).values()]
     turn = "swarm-" + new_id()[:8]
     app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
     reply: list[str] = []
     has_gh = bool(_keys(app).get(f"gh:{g['id']}"))
-    prompt = brief(g, st, settings(app)["owner"], has_gh)
+    prev = getattr(app.state, "swarm_prev", {}).pop(st["id"], "")
+    prompt = brief(g, st, settings(app)["owner"], has_gh, prev)
     if has_gh and context.get("focus"):            # an agent's own chat only offers its tools: add the GitHub ones
         context["focus"] = {**context["focus"], "tools": [*context["focus"]["tools"], "swarm_git_read",
                                                           "swarm_git_commit", "swarm_git_pull_request"]}

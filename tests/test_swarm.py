@@ -430,3 +430,25 @@ def test_run_goal_again_from_the_start_or_continue_past_a_review(c):
         assert gg["iteration"] == 2 and gg["steps"][0]["status"] in ("queued", "running", "done")
         assert all(s["status"] == "idle" and not s["output"] for s in gg["steps"][1:])
         wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "review")
+
+
+def test_build_steps_return_the_page_and_reruns_get_their_last_result(c):
+    from app.routers.swarm import brief
+    login(c)
+    g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+    ui = next(s for s in g["steps"] if s["title"] == "Build UI")
+    commit = next(s for s in g["steps"] if s["title"] == "Commit")
+    assert "complete main page" in brief(g, ui) and "complete main page" not in brief(g, commit)
+    assert "complete main page" not in brief(g, g["steps"][0])                    # Research
+    ui["feedback"] = "Fix the first letters"
+    text = brief(g, ui, prev="<h1>old page</h1>")
+    ui["feedback"] = ""
+    assert "Your last result" in text and "<h1>old page</h1>" in text
+    with c:
+        url = f"/api/admin/swarm/goals/{g['id']}/steps/{ui['id']}"
+        c.post(f"{url}/run")
+        wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == ui["id"])["status"] == "done")
+        c.post(f"{url}/run", json={"feedback": "Fix the first letters"})
+        b = wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == ui["id"])["status"] == "done")
+    out = next(s for s in goal(b, g["title"])["steps"] if s["id"] == ui["id"])["output"]
+    assert "Your last result" in out and "Mock agent" in out                      # the mock echoes what it was asked

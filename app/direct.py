@@ -185,7 +185,7 @@ class DirectAgent:
         Thinking first is what made replies start a minute late on CPU servers."""
         body: dict[str, Any] = {"model": c["model"], "messages": messages, "stream": True, "think": self.s.direct_think,
                                 "keep_alive": "30m",
-                                "options": {"temperature": 0.3, "num_predict": self.s.direct_max_tokens}}
+                                "options": {"temperature": 0.3, "num_predict": out.get("max_tokens") or self.s.direct_max_tokens}}
         if tools:
             body["tools"] = tools
         url = f"{self.s.ollama_url.rstrip('/')}/api/chat"
@@ -215,7 +215,7 @@ class DirectAgent:
 
     async def _round_openai(self, c, base, headers, messages, tools, out) -> AsyncIterator[dict[str, Any]]:
         body: dict[str, Any] = {"model": c["model"], "messages": messages, "stream": True,
-                                "temperature": 0.3, "max_tokens": self.s.direct_max_tokens}
+                                "temperature": 0.3, "max_tokens": out.get("max_tokens") or self.s.direct_max_tokens}
         if tools:
             body["tools"] = tools
         if c["provider"] == "openrouter":
@@ -266,7 +266,8 @@ class DirectAgent:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}, *self._history(conversation, text)]
         for rnd in range(self.s.direct_tool_rounds + 1):
             offer = tools if rnd < self.s.direct_tool_rounds else []      # the last round must answer in words
-            out: dict[str, Any] = {"said": [], "calls": [], "usage": {}, "think": ThinkFilter()}
+            out: dict[str, Any] = {"said": [], "calls": [], "usage": {}, "think": ThinkFilter(),
+                                   "max_tokens": context.get("maxTokens")}     # e.g. the Swarm board's long builds
             started, err = time.monotonic(), None
             # for watchers like the Swarm board's log (the web chat ignores these)
             yield {"type": "round", "n": rnd + 1, "model": llm.label(c), "local": native,

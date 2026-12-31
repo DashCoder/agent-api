@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     hermes_timeout_s: float = 300.0
     swarm_max_parallel: int = 8             # Swarm board: steps running at once; the rest wait their turn
     swarm_step_timeout_s: float = 1800.0    # a Swarm step that runs longer than this is stopped
+    swarm_max_tokens: int = 32000           # longest answer a Swarm step may write (a whole web page can be 15k+)
     swarm_github_owner: str = ""            # Swarm builds' repositories go under this account/org (blank: the agent's own)
     swarm_github_agent: str = ""            # the GitHub account the agents push as (shown in "give it access" steps)
     # Where admins open the full Hermes dashboard (e.g. a Tailscale Serve URL).

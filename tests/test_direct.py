@@ -240,6 +240,7 @@ def test_swarm_log_shows_rounds_tokens_and_tools(tmp_path):
     a = st["activity"]
     assert a["tokensIn"] == 1800 and a["tokensOut"] == 24 and a["chars"] == len(st["output"]) and a["rounds"] == 2
     assert a["free"] and a["cost"] == 0 and not a["costEstimated"]
+    assert fake.bodies[0]["options"]["num_predict"] == 32000                     # Swarm steps may write long pages
     _, events = chat(c, "Hello")                                     # the chat gets no round/usage/tool events
     assert {e["type"] for e in events} <= {"start", "delta", "progress", "done"}
 
