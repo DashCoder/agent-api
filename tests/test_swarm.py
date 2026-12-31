@@ -408,3 +408,22 @@ def test_goal_github_token_reads_other_repos_and_pushes_only_to_its_own(c):
     assert err and "no GitHub token" in r["error"]
     b = c.put(url, json={"token": "", "goal": g["id"]}).json()
     assert goal(b, g["title"])["uses"]["github"] is None
+
+
+def test_run_goal_again_from_the_start_or_continue_past_a_review(c):
+    login(c)
+    c.score = 2
+    with c:
+        g = goal(c.get("/api/admin/swarm").json(), "Chapter of story with AI endings")
+        judge = next(s for s in g["steps"] if s["kind"] == "judge")
+        c.post(f"/api/admin/swarm/goals/{g['id']}/run")
+        wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "review")
+        r = c.post(f"/api/admin/swarm/goals/{g['id']}/run")
+        assert r.status_code == 409 and "waiting for you" in r.json()["detail"]
+        b = c.post(f"/api/admin/swarm/goals/{g['id']}/run", json={"start": "continue"}).json()   # accept; nothing after it
+        assert {s["status"] for s in goal(b, g["title"])["steps"]} == {"done"}
+        b = c.post(f"/api/admin/swarm/goals/{g['id']}/run", json={"start": "start"}).json()
+        gg = goal(b, g["title"])
+        assert gg["iteration"] == 2 and gg["steps"][0]["status"] in ("queued", "running", "done")
+        assert all(s["status"] == "idle" and not s["output"] for s in gg["steps"][1:])
+        wait(c, lambda b: next(s for s in goal(b, g["title"])["steps"] if s["id"] == judge["id"])["status"] == "review")

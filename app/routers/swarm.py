@@ -845,23 +845,42 @@ async def fix_step(gid: str, sid: str, body: FixIn, request: Request):
 
 
 # -- running goals ----------------------------------------------------------------------------------------------
+class RunGoalIn(BaseModel):
+    # next: from the first step that isn't done (the default) · start: every step again, from the first
+    # continue: accept the step that's waiting for a review, then go on
+    start: Literal["next", "start", "continue"] = "next"
+
+
 @router.post("/goals/{gid}/run")
-async def run_goal(gid: str, request: Request):
-    """Run the steps in order from the first one that isn't done; each done step starts the next."""
+async def run_goal(gid: str, request: Request, body: RunGoalIn | None = None):
+    """Run the steps in order; each done step starts the next."""
     app = request.app
     g, _ = _find(app, gid)
+    how = body.start if body else "next"
     if not g["steps"]:
         raise HTTPException(400, "Add a step first.")
     if any(st["status"] in BUSY for st in g["steps"]):
         raise HTTPException(409, "This goal is already running.")
+    if how == "start":                       # e.g. after changing the goal: every step runs again
+        for st in g["steps"]:
+            st.update(status="idle", output="", progress=[], error=None, approval=None, verdict=None, facts={},
+                      git={}, feedback="")
+        g["iteration"] = g.get("iteration", 1) + 1
     nxt = next((st for st in g["steps"] if st["status"] != "done"), None)
     if nxt is None:
-        raise HTTPException(409, "Every step is done. Reset a step to run it again.")
+        raise HTTPException(409, "Every step is done. Use “Run again from the start”, or reset a step.")
+    if nxt["status"] == "review" and how == "continue":
+        nxt["status"] = "done"
+        app.state.db.audit(_who(request), "swarm.step_accept", f"{g['title']} · {nxt['title']}")
+        nxt = next((st for st in g["steps"] if st["status"] != "done"), None)
+        if nxt is None:
+            _save(app)
+            return view(app)
     if nxt["status"] in WAITING:
-        raise HTTPException(409, f"“{nxt['title']}” is waiting for you first.")
+        raise HTTPException(409, f"“{nxt['title']}” is waiting for you first: open it, or run again from the start.")
     g["auto"], g["until"] = True, None
     _start(app, g, nxt, security.caller_of(request))
-    app.state.db.audit(_who(request), "swarm.goal_run", g["title"])
+    app.state.db.audit(_who(request), "swarm.goal_run", g["title"], start=how)
     return view(app)
 
 
