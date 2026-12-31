@@ -399,6 +399,9 @@ def test_goal_github_token_reads_other_repos_and_pushes_only_to_its_own(c):
     assert r["repo"] == "inagenticai/HL7-v2-Practise-quiz" and r["branch"] == "swarm/hl7-v2-practise-quiz" and r["files"] == ["index.html"]
     assert ("POST", "/user/repos", "Bearer github_pat_goaltoken1234567890ab") in fake.calls       # made it (private)
     assert fake.refs[("inagenticai/HL7-v2-Practise-quiz", "swarm/hl7-v2-practise-quiz")] == "c0ffee1234567890"
+    r = c.get(f"/api/admin/swarm/goals/{g['id']}/file?path=").json()       # the page the agents committed
+    assert r["entries"] == [{"name": "README.md", "type": "file", "size": 3}]
+    assert c.get(f"/api/admin/swarm/goals/{g['id']}/file?path=missing.html").status_code == 404
     err, r = call("swarm_git_pull_request", {"goal_id": g["id"], "title": "Quiz"})
     assert not err and r["pr"] == "https://github.com/inagenticai/HL7-v2-Practise-quiz/pull/1"
     err, r = call("swarm_git_commit", {"goal_id": g["id"], "message": "x", "files": [{"path": "../etc/passwd", "content": "x"}]})

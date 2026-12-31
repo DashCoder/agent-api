@@ -42,7 +42,16 @@ BUSY = ("queued", "running")
 LABEL_END = {"done": "done", "review": "finished, waiting for your check", "approval": "waiting for your OK",
              "failed": "failed", "stopped": "stopped"}
 WAITING = ("review", "approval")
-OUTPUT_MAX = 40_000      # characters of a step's result kept
+OUTPUT_MAX = 40_000      # characters of a step's result on the board (the whole result is kept apart, up to FULL_MAX)
+FULL_MAX = 2_000_000
+
+
+def _short(text: str) -> str:
+    """The board shows the start and the end of a long result; the whole of it is at …/output."""
+    if len(text) <= OUTPUT_MAX:
+        return text
+    return (text[:20_000] + f"\n\n…({len(text) - 38_000:,} characters not shown here: open the whole result)…\n\n"
+            + text[-18_000:])
 CONTEXT_MAX = 4_000      # characters of each earlier step's result given to the next steps
 
 OLD_COMMIT = ("Commit the work from the earlier steps to git: make a branch named after the goal, add the files, commit "
@@ -844,6 +853,37 @@ async def fix_step(gid: str, sid: str, body: FixIn, request: Request):
     return view(app)
 
 
+def full_output(app: FastAPI, st: dict) -> str:
+    if st["status"] in BUSY or not st["output"]:
+        return st["output"]
+    return app.state.db.get_setting(f"swarm.out.{st['id']}") or st["output"]
+
+
+@router.get("/goals/{gid}/steps/{sid}/output")
+async def step_output(gid: str, sid: str, request: Request):
+    """A step's whole result (the board shows the start and end of long ones), e.g. to preview a big page."""
+    _, st = _find(request.app, gid, sid)
+    return {"text": full_output(request.app, st)}
+
+
+@router.get("/goals/{gid}/file")
+async def goal_file(gid: str, request: Request, path: str = "index.html", ref: str = ""):
+    """A file from the goal's repository and branch, read with the goal's GitHub token (e.g. to preview the page
+    the agents committed)."""
+    from types import SimpleNamespace
+    from . import swarm_git
+    app = request.app
+    g, _ = _find(app, gid)
+    try:
+        r = await swarm_git.t_read(SimpleNamespace(request=request), {"goal_id": g["id"], "path": path,
+                                                                     **({"ref": ref} if ref else {})})
+    except swarm_git.GitError as e:
+        raise HTTPException(400, str(e)) from None
+    if not r.get("found", True) or ("content" not in r and "entries" not in r):
+        raise HTTPException(404, f"{path} isn't in {r.get('repo', 'the repository')} yet.")
+    return r
+
+
 # -- running goals ----------------------------------------------------------------------------------------------
 class RunGoalIn(BaseModel):
     # next: from the first step that isn't done (the default) · start: every step again, from the first
@@ -1000,7 +1040,8 @@ def _recost(st: dict) -> None:
 
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
-              startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={}, git={})
+              startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={}, git={}, outputSize=0)
+    app.state.db.execute("DELETE FROM settings WHERE key = ?", (f"swarm.out.{st['id']}",))
     busy = sum(x["status"] == "running" for y in board(app)["goals"] for x in y["steps"])
     note(st, f"Queued (iteration {g.get('iteration', 1)}, run {st.get('runs', 0) + 1})" +
          (f": waiting for a free slot, {busy} of {app.state.settings.swarm_max_parallel} running" if
@@ -1101,7 +1142,7 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
                 if not reply:
                     note(st, f"First words after {_mins(time.time() - started)}: it has read the task and is writing")
                 reply.append(ev["text"])
-                st["output"] = security.redact("".join(reply), secrets)[-OUTPUT_MAX:]
+                st["output"] = _short(security.redact("".join(reply), secrets))
                 _activity(st, chars=len(st["output"]), phase="writing")
                 _recost(st)
             elif ev["type"] == "round":
@@ -1152,7 +1193,10 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
                 note(st, f"Asked for your OK: {st['approval']['prompt']}")
     finally:
         app.state.active_turns.pop(turn, None)
-    st["output"] = security.redact("".join(reply).strip(), secrets)[-OUTPUT_MAX:]
+    full = security.redact("".join(reply).strip(), secrets)[:FULL_MAX]
+    app.state.db.set_setting(f"swarm.out.{st['id']}", full)
+    st["outputSize"] = len(full)
+    st["output"] = _short(full)
 
 
 async def _judge(app: FastAPI, g: dict, st: dict) -> None:
@@ -1220,7 +1264,8 @@ def _log(app: FastAPI, g: dict, st: dict) -> None:
              "LLM judge" if st["kind"] == "judge" else agent, (st.get("activity") or {}).get("model") or model_of(app, st, g),
              g.get("iteration", 1),
              st.get("runs", 1), st["status"], round((st.get("finishedAt") or time.time()) - st["startedAt"], 1),
-             len(st["output"]), v.get("score"), st.get("feedback", ""), st.get("error"), st["output"][:20_000],
+             st.get("outputSize") or len(st["output"]), v.get("score"), st.get("feedback", ""), st.get("error"),
+             full_output(app, st)[:200_000],
              a.get("tokensIn") or None, a.get("tokensOut") or None, a.get("cost"), int(bool(a.get("costEstimated")))))
     except Exception:  # noqa: BLE001 — the log must never break a run
         pass
@@ -1258,7 +1303,7 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
         st.update(status="failed", error=security.redact(f"{e.__class__.__name__}: {e}", security.known_secrets(app)))
     finally:
         st["finishedAt"] = time.time()
-        st["facts"] = {**facts(st["output"]), **(st.get("git") or {})} if st["kind"] == "agent" else {}
+        st["facts"] = {**facts(full_output(app, st)), **(st.get("git") or {})} if st["kind"] == "agent" else {}
         app.state.swarm_tasks.pop(st["id"], None)
         a = st.get("activity") or {}
         note(st, f"Ended: {LABEL_END.get(st['status'], st['status'])} after {_mins(st['finishedAt'] - (st['startedAt'] or st['finishedAt']))}"

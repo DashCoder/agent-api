@@ -391,3 +391,26 @@ def test_hermes_mode_goal_model_runs_builds_directly_but_commit_stays_on_hermes(
     commit = next(x for x in g["steps"] if x["title"] == "Commit")
     board_g = c.app.state.swarm["goals"][0]
     assert runner(c.app, board_g, commit) is None                        # Commit goes to Hermes
+
+
+def test_swarm_keeps_the_whole_of_a_long_result_for_preview(tmp_path):
+    import time as _t
+    page = "```html\n<!doctype html><html><body><h1>Primer</h1>" + ("<p>x</p>" * 9000) + "</body></html>\n```\nCOMMIT: abc1234"
+    fake = FakeOllama(chunks({"content": page}))
+    c = make(tmp_path, fake)
+    login(c)
+    with c:
+        g = c.get("/api/admin/swarm").json()["goals"][0]
+        st = next(x for x in g["steps"] if x["title"] == "Build UI")
+        c.post(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}/run")
+        for _ in range(100):
+            st = next(x for x in c.get("/api/admin/swarm").json()["goals"][0]["steps"] if x["id"] == st["id"])
+            if st["status"] not in ("queued", "running"):
+                break
+            _t.sleep(0.03)
+    assert st["status"] == "done" and st["outputSize"] == len(page) and len(st["output"]) < 40_500
+    assert st["output"].startswith("```html") and "characters not shown here" in st["output"] and st["facts"]["commit"] == "abc1234"
+    full = c.get(f"/api/admin/swarm/goals/{g['id']}/steps/{st['id']}/output").json()["text"]
+    assert full == page
+    run = c.get("/api/admin/swarm/runs").json()["runs"][0]
+    assert c.get(f"/api/admin/swarm/runs/{run['id']}").json()["output"] == page
