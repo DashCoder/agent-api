@@ -54,7 +54,7 @@ def rpc(c, method, params=None):
 def test_plugin_adds_routes_tools_tables_and_config(tmp_path):
     c = make(tmp_path, [plugin])
     assert c.get("/api/config").json()["plugins"] == [{"name": "demo", "version": "1.2.3", "adminPages": ["/admin/demo"]}]
-    assert [t["name"] for t in rpc(c, "tools/list")["result"]["tools"]] == ["add_note"]
+    assert [t["name"] for t in rpc(c, "tools/list")["result"]["tools"] if not t["name"].startswith("swarm_git_")] == ["add_note"]
     assert "Demo tools." in rpc(c, "initialize")["result"]["instructions"]
     res = rpc(c, "tools/call", {"name": "add_note", "arguments": {"text": "hi"}})["result"]
     assert not res["isError"] and json.loads(res["content"][0]["text"])["greeting"] == "hello"
@@ -72,7 +72,8 @@ def test_migrations_run_once_across_restarts(tmp_path):
 def test_no_plugins_means_empty_mcp_and_config(tmp_path):
     c = make(tmp_path, [])
     assert c.get("/api/config").json()["plugins"] == []
-    assert rpc(c, "tools/list")["result"]["tools"] == []
+    assert [t["name"] for t in rpc(c, "tools/list")["result"]["tools"]] == [          # only the Swarm board's GitHub tools
+        "swarm_git_read", "swarm_git_commit", "swarm_git_pull_request"]
 
 
 def test_mcp_needs_key(tmp_path):

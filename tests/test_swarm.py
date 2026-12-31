@@ -1,5 +1,7 @@
 """Swarm board: goals with steps, each run by an agent in the background (in parallel), with reviews and approvals."""
+import base64
 import json
+import re
 import time
 
 import httpx
@@ -305,3 +307,104 @@ def test_fix_an_issue_found_in_the_preview_at_any_stage(c):
         gg = goal(b, g["title"])
         assert next(s for s in gg["steps"] if s["id"] == judge["id"])["status"] == "done" and not gg["auto"]
         assert next(s for s in gg["steps"] if s["title"] == "Deploy")["status"] == "idle"
+
+
+class FakeGitHub:
+    """Just enough of the GitHub REST API for the swarm_git tools."""
+    def __init__(self):
+        self.calls, self.repos, self.refs, self.prs = [], {"other/lib": {"default_branch": "main"}}, {}, []
+
+    def __call__(self, req: httpx.Request):
+        p, m = req.url.path, req.method
+        auth = req.headers.get("authorization")
+        self.calls.append((m, p, auth))
+        body = json.loads(req.content) if req.content else {}
+        if auth != "Bearer github_pat_goaltoken1234567890ab":
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        if p == "/user":
+            return httpx.Response(200, json={"login": "inagenticai"})
+        if p == "/user/repos" and m == "POST":
+            self.repos[f"inagenticai/{body['name']}"] = {"default_branch": "main"}
+            self.refs[(f"inagenticai/{body['name']}", "main")] = "base0"
+            return httpx.Response(201, json={"default_branch": "main"})
+        mm = re.match(r"^/repos/([^/]+/[^/]+)(.*)$", p)
+        if not mm:
+            return httpx.Response(404, json={})
+        full, rest = mm.groups()
+        if full not in self.repos:
+            return httpx.Response(404, json={"message": "Not Found"})
+        if rest == "":
+            return httpx.Response(200, json=self.repos[full])
+        if rest.startswith("/contents"):
+            if full == "other/lib" and rest == "/contents/src/util.js":
+                return httpx.Response(200, json={"encoding": "base64", "size": 9, "content": base64.b64encode(b"export 1;").decode()})
+            if rest == "/contents/":
+                return httpx.Response(200, json=[{"name": "README.md", "type": "file", "size": 3}])
+            return httpx.Response(404, json={})
+        if rest.startswith("/git/ref/heads/"):
+            sha = self.refs.get((full, rest.split("/git/ref/heads/")[1]))
+            return httpx.Response(200, json={"object": {"sha": sha}}) if sha else httpx.Response(404, json={})
+        if rest == "/git/refs" and m == "POST":
+            self.refs[(full, body["ref"].removeprefix("refs/heads/"))] = body["sha"]
+            return httpx.Response(201, json={})
+        if rest.startswith("/git/commits/"):
+            return httpx.Response(200, json={"tree": {"sha": "tree0"}})
+        if rest == "/git/trees":
+            self.tree = body
+            return httpx.Response(201, json={"sha": "tree1"})
+        if rest == "/git/commits":
+            return httpx.Response(201, json={"sha": "c0ffee1234567890"})
+        if rest.startswith("/git/refs/heads/") and m == "PATCH":
+            self.refs[(full, rest.split("/git/refs/heads/")[1])] = body["sha"]
+            return httpx.Response(200, json={})
+        if rest.startswith("/pulls") and m == "GET":
+            return httpx.Response(200, json=self.prs)
+        if rest == "/pulls" and m == "POST":
+            pr = {"html_url": f"https://github.com/{full}/pull/1", "number": 1}
+            self.prs.append(pr)
+            return httpx.Response(201, json=pr)
+        return httpx.Response(404, json={})
+
+
+def test_goal_github_token_reads_other_repos_and_pushes_only_to_its_own(c):
+    import asyncio as _a
+    from app.routers.mcp import call_tool
+    fake = FakeGitHub()
+    c.app.state.github_transport = httpx.MockTransport(fake)
+    login(c)
+    g = goal(c.get("/api/admin/swarm").json(), "HL7 v2 Practise quiz")
+    url = "/api/admin/swarm/github-token"
+    assert c.put(url, json={"token": "nope", "goal": g["id"]}).status_code == 400
+    assert c.put(url, json={"token": "github_pat_wrongwrongwrongwrongwr", "goal": g["id"]}).status_code == 400
+    b = c.put(url, json={"token": "github_pat_goaltoken1234567890ab", "goal": g["id"]}).json()
+    gg = goal(b, g["title"])
+    assert gg["uses"]["github"] == {"login": "inagenticai", "hint": "…90ab"}
+    assert "github_pat_goaltoken" not in json.dumps(b)                      # never sent back
+    commit = next(s for s in gg["steps"] if s["title"] == "Commit")
+    from app.routers.swarm import brief
+    assert f'goal_id "{g["id"]}"' in brief(gg, commit, "", True) and "swarm_git_commit" in brief(gg, commit, "", True)
+
+    def call(name, args):
+        c.app.state.active_turns["t"] = {"role": "admin", "email": None}
+        try:
+            out = _a.run(call_tool(c.app, name, args))
+        finally:
+            c.app.state.active_turns.pop("t", None)
+        return out["isError"], json.loads(out["content"][0]["text"])
+
+    err, r = call("swarm_git_read", {"goal_id": g["id"], "repo": "other/lib", "path": "src/util.js"})
+    assert not err and r["content"] == "export 1;"                          # reference code in another repository
+    err, r = call("swarm_git_commit", {"goal_id": g["id"], "message": "Quiz", "files": [{"path": "index.html", "content": "<h1>Q</h1>"}]})
+    assert not err, r
+    assert r["repo"] == "inagenticai/HL7-v2-Practise-quiz" and r["branch"] == "swarm/hl7-v2-practise-quiz" and r["files"] == ["index.html"]
+    assert ("POST", "/user/repos", "Bearer github_pat_goaltoken1234567890ab") in fake.calls       # made it (private)
+    assert fake.refs[("inagenticai/HL7-v2-Practise-quiz", "swarm/hl7-v2-practise-quiz")] == "c0ffee1234567890"
+    err, r = call("swarm_git_pull_request", {"goal_id": g["id"], "title": "Quiz"})
+    assert not err and r["pr"] == "https://github.com/inagenticai/HL7-v2-Practise-quiz/pull/1"
+    err, r = call("swarm_git_commit", {"goal_id": g["id"], "message": "x", "files": [{"path": "../etc/passwd", "content": "x"}]})
+    assert err and "Not an allowed" in r["error"]
+    story = goal(c.get("/api/admin/swarm").json(), "Chapter of story with AI endings")
+    err, r = call("swarm_git_read", {"goal_id": story["id"], "path": ""})                     # no token on this goal
+    assert err and "no GitHub token" in r["error"]
+    b = c.put(url, json={"token": "", "goal": g["id"]}).json()
+    assert goal(b, g["title"])["uses"]["github"] is None

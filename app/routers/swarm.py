@@ -23,6 +23,8 @@ import asyncio
 import json
 import re
 import time
+
+import httpx
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -128,6 +130,8 @@ def register(app: FastAPI) -> None:
                else {"provider": "ollama", "model": getattr(s, "direct_model", "") or "qwen3:8b"})
     llm.register(app, HELPER, name="Swarm prompt helper", uses="Helps write a goal's prompt on the Swarm board",
                  default=default)
+    from . import swarm_git
+    swarm_git.register(app)               # GitHub tools that use each goal's own token (never shown to the model)
     app.state.db.execute(RUNS_TABLE)
     app.state.db.execute("CREATE INDEX IF NOT EXISTS ix_swarm_runs_ts ON swarm_runs(ts)")
     have = {r["name"] for r in app.state.db.all("PRAGMA table_info(swarm_runs)")}
@@ -250,10 +254,13 @@ def view(app: FastAPI) -> dict[str, Any]:
                       "estimated": est or any(a.get("costEstimated") for a in live)}
     count["cost"] = round(sum(g["spent"]["cost"] or 0 for g in goals if not g["archived"]), 5)
     keys = _keys(app)
+    logins = app.state.db.get_setting("swarm.ghlogins") or {}
     for g in goals:          # what each goal runs on (model and key), shown on its tile
         m = model_for(app, g)
+        gh = keys.get(f"gh:{g['id']}")
         g["uses"] = {"model": m, "label": llm.label(m) if m.get("provider") else "Hermes' own model",
-                     "key": "goal" if keys.get(g["id"]) else None, "keyHint": _hint(keys[g["id"]]) if keys.get(g["id"]) else ""}
+                     "key": "goal" if keys.get(g["id"]) else None, "keyHint": _hint(keys[g["id"]]) if keys.get(g["id"]) else "",
+                     "github": {"login": logins.get(g["id"], ""), "hint": _hint(gh)} if gh else None}
     return {"goals": [g for g in goals if not g["archived"]], "archived": [g for g in goals if g["archived"]],
             "agents": agents(app), "templates": TEMPLATES, "counts": count,
             "github": {"owner": settings(app)["owner"], "agent": settings(app)["agent"],
@@ -473,6 +480,35 @@ async def save_key(body: KeyIn, request: Request):
                 raise HTTPException(400, f"That key didn't work: {msg}.")
     _save_key(app, who, key or None)
     app.state.db.audit(_who(request), "swarm.key_set" if key else "swarm.key_removed", who)
+    return view(app)
+
+
+class GithubIn(BaseModel):
+    token: str = Field(default="", max_length=300)    # empty: remove it
+    goal: str = Field(min_length=1, max_length=20)
+
+
+@router.put("/github-token")
+async def save_github_token(body: GithubIn, request: Request):
+    """A goal's own GitHub token: agents read other repositories and push to the goal's repository with it, through
+    the swarm_git_* tools. Checked with GitHub, stored encrypted, never shown again."""
+    from . import swarm_git
+    app = request.app
+    g, _ = _find(app, body.goal)
+    token = body.token.strip()
+    logins = app.state.db.get_setting("swarm.ghlogins") or {}
+    if token:
+        if not re.fullmatch(r"(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}", token):
+            raise HTTPException(400, "A GitHub token starts with github_pat_ (fine-grained) or ghp_ (classic).")
+        try:
+            logins[g["id"]] = await swarm_git.whoami(app, token)
+        except (swarm_git.GitError, httpx.HTTPError) as e:
+            raise HTTPException(400, f"That token didn't work: {e}") from None
+    else:
+        logins.pop(g["id"], None)
+    _save_key(app, f"gh:{g['id']}", token or None)
+    app.state.db.set_setting("swarm.ghlogins", logins)
+    app.state.db.audit(_who(request), "swarm.github_token_set" if token else "swarm.github_token_removed", g["title"])
     return view(app)
 
 
@@ -945,7 +981,7 @@ def _recost(st: dict) -> None:
 
 def _start(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     st.update(status="queued", output="", progress=[], error=None, approval=None, verdict=None,
-              startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={})
+              startedAt=time.time(), finishedAt=None, log=[], activity=None, facts={}, git={})
     busy = sum(x["status"] == "running" for y in board(app)["goals"] for x in y["steps"])
     note(st, f"Queued (iteration {g.get('iteration', 1)}, run {st.get('runs', 0) + 1})" +
          (f": waiting for a free slot, {busy} of {app.state.settings.swarm_max_parallel} running" if
@@ -970,7 +1006,7 @@ def _after(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     _start(app, g, nxt, caller)
 
 
-def brief(g: dict, st: dict, default_owner: str = "") -> str:
+def brief(g: dict, st: dict, default_owner: str = "", github: bool = False) -> str:
     """What the step's agent is asked: the goal, what earlier steps made, then its own task."""
     parts = [f"You're one of several AI agents working on a goal, step by step. Your step: “{st['title']}”.",
              f"\n# Main goal: {g['title']}"]
@@ -982,7 +1018,7 @@ def brief(g: dict, st: dict, default_owner: str = "") -> str:
         parts.append("\n## Linked resources\n" + "\n".join(f"- {r}" for r in g["resources"]))
     code = g.get("code")
     if code and st["kind"] == "agent":
-        code = {**code, "owner": code.get("owner") or default_owner}
+        code = {**code, "owner": code.get("owner") or ("" if github else default_owner)}
         where = f"{code['owner']}/{code['repo']}" if code["owner"] else f"{code['repo']} (under the GitHub account you're signed in with)"
         parts.append("\n## Where the code goes\n"
                      f"- Repository: {where}" + (" — if it doesn't exist yet, create it as a private repository "
@@ -990,6 +1026,11 @@ def brief(g: dict, st: dict, default_owner: str = "") -> str:
                      f"\n- Branch for this work: {code['branch']} (from main), merged only through a reviewed pull request"
                      "\n- Never commit to, push to or change any other repository — in particular not "
                      + ", ".join(sorted(PROTECTED_REPOS)) + ".")
+        if github:
+            parts.append(f"- This goal has its own GitHub access, held by the board. Use the tools swarm_git_read (read "
+                         f"any file or folder, also in other repositories you need to reference), swarm_git_commit and "
+                         f"swarm_git_pull_request, always with goal_id \"{g['id']}\". Don't use git or gh in a terminal "
+                         "for this goal, and never ask for or show a token.")
     earlier = [x for x in g["steps"][:g["steps"].index(st)] if x["output"] and x["status"] in ("done", "review")]
     if earlier:
         parts.append("\n## Results of the earlier steps")
@@ -1027,7 +1068,11 @@ async def _ask(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
     turn = "swarm-" + new_id()[:8]
     app.state.active_turns[turn] = caller          # tool calls in this run are the admin's (routers/mcp.py)
     reply: list[str] = []
-    prompt = brief(g, st, settings(app)["owner"])
+    has_gh = bool(_keys(app).get(f"gh:{g['id']}"))
+    prompt = brief(g, st, settings(app)["owner"], has_gh)
+    if has_gh and context.get("focus"):            # an agent's own chat only offers its tools: add the GitHub ones
+        context["focus"] = {**context["focus"], "tools": [*context["focus"]["tools"], "swarm_git_read",
+                                                          "swarm_git_commit", "swarm_git_pull_request"]}
     note(st, f"Sent the task: {len(prompt):,} characters (about {len(prompt) // 4:,} tokens) with the goal and "
              f"{sum(1 for x in g['steps'][:g['steps'].index(st)] if x['output'])} earlier results")
     started = time.time()
@@ -1194,7 +1239,7 @@ async def _run(app: FastAPI, g: dict, st: dict, caller: dict) -> None:
         st.update(status="failed", error=security.redact(f"{e.__class__.__name__}: {e}", security.known_secrets(app)))
     finally:
         st["finishedAt"] = time.time()
-        st["facts"] = facts(st["output"]) if st["kind"] == "agent" else {}
+        st["facts"] = {**facts(st["output"]), **(st.get("git") or {})} if st["kind"] == "agent" else {}
         app.state.swarm_tasks.pop(st["id"], None)
         a = st.get("activity") or {}
         note(st, f"Ended: {LABEL_END.get(st['status'], st['status'])} after {_mins(st['finishedAt'] - (st['startedAt'] or st['finishedAt']))}"
